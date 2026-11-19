@@ -116,6 +116,11 @@ export interface PostsCounts {
   attention: number;
 }
 
+export interface TeamPostFilterOptions {
+  submitterIds: string[];
+  accountIds: string[];
+}
+
 export interface PostsListResponse {
   enabled: boolean;
   posts: ManualPostListItem[];
@@ -123,6 +128,7 @@ export interface PostsListResponse {
   page: number;
   perPage: number;
   counts: PostsCounts;
+  filterOptions?: TeamPostFilterOptions;
 }
 
 export interface OverviewActivity {

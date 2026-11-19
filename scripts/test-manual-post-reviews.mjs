@@ -96,6 +96,7 @@ function createHarness() {
   } };
   const storage = loadModule("../src/lib/posts.ts", {
     "@/lib/project-db": { database: () => pool }, "./post-types": postTypes,
+    "./social-account-platform": loadModule("../src/lib/social-account-platform.ts"),
     "@/lib/image-uploads": { getImageUploads: async ids => { throw new Error(`Legacy posts must not query image uploads: ${ids}`); } },
     "@/lib/video-uploads": { getVideoUpload: async () => { throw new Error("Legacy image posts must not query video uploads"); } }
   });
@@ -238,6 +239,38 @@ test("team reads expose only the submitted version, with per-account publication
   assert.equal(await storage.getSubmittedAttachment(postId, 4, "inline", false), null);
   assert.equal(await storage.getSubmittedAttachment(postId, 5, "inline", false), null);
   assert.equal((await storage.getManualPost("owner", postId)).content, "private rewrite");
+}));
+
+test("team filters combine platform, account and submitter on current submitted targets", () => withHarness(async ({ sql, storage }) => {
+  sql.exec(`
+    INSERT INTO users VALUES ('other', 'member', 0, 'Other'), ('x-only', 'member', 0, 'X Only');
+    INSERT INTO posts (id, owner_user_id, title, content, version, created_at, updated_at) VALUES
+      ('other-post', 'other', 'Other post', '', 1, '${submittedAt}', '${submittedAt}'),
+      ('x-only-post', 'x-only', 'X post', '', 2, '${submittedAt}', '${submittedAt}');
+    INSERT INTO post_targets (id, post_id, integration_id, platform, status, snapshot_version) VALUES
+      ('owner-fb', '${postId}', 'fb-owner', 'facebook', 'accepted', 4),
+      ('owner-planned', '${postId}', 'fb-planned', 'facebook', 'not_started', 0),
+      ('other-fb', 'other-post', 'fb-other', 'facebook', 'accepted', 1),
+      ('x-only-current', 'x-only-post', 'x-channel', 'x', 'accepted', 2),
+      ('x-only-stale', 'x-only-post', 'fb-stale', 'facebook', 'failed', 1);
+  `);
+  const team = { ...filters, submitted: true };
+  const facebook = await storage.listManualPosts("admin", { ...team, platform: "facebook", perPage: 1 });
+  assert.equal(facebook.counts.all, 2);
+  assert.equal(facebook.items.length, 1);
+  assert.deepEqual(facebook.filterOptions.submitterIds.sort(), ["other", "owner"]);
+
+  const ownerFacebook = { ...team, platform: "facebook", submitter: "owner" };
+  const selected = await storage.listManualPosts("admin", { ...ownerFacebook, integrationId: "fb-owner" });
+  assert.deepEqual(selected.items.map(item => item.id), [postId]);
+  assert.equal(selected.counts.all, 1);
+  assert.deepEqual(selected.filterOptions.accountIds, ["fb-owner"]);
+  const ownerAllPlatforms = await storage.listManualPosts("admin", { ...team, submitter: "owner" });
+  assert.deepEqual(ownerAllPlatforms.filterOptions.accountIds.sort(), ["account", "fb-owner"]);
+  for (const integrationId of ["account", "fb-other", "fb-planned"]) {
+    assert.equal((await storage.listManualPosts("admin", { ...ownerFacebook, integrationId })).total, 0);
+  }
+  assert.equal((await storage.listManualPosts("admin", { ...ownerFacebook, submitter: "x-only" })).total, 0);
 }));
 
 test("all rejected targets are frozen and cannot be edited or deleted", () => withHarness(async harness => {

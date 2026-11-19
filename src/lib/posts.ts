@@ -13,17 +13,21 @@ import {
   type PostPublishMode,
   type PostTarget,
   type PostTargetStatus,
-  type PostsCounts
+  type PostsCounts,
+  type TeamPostFilterOptions
 } from "./post-types";
 import type { ValidatedPostImage } from "./post-media";
 import { getVideoUpload } from "@/lib/video-uploads";
 import { getImageUploads } from "@/lib/image-uploads";
 import { areImageMediaIds, getImagePreviewUrl } from "./image-types";
+import { getSocialAccountIdentifiers } from "./social-account-platform";
+
+const SUBMITTED_TARGET_STATUSES = "('submitting','accepted','failed','pending_unknown')";
 
 // Authorization depends on the current version, not whether any older revision was submitted.
 const CURRENT_SUBMISSION = `EXISTS (SELECT 1 FROM post_targets submitted
   WHERE submitted.post_id=p.id AND submitted.snapshot_version=p.version
-    AND submitted.status IN ('submitting','accepted','failed','pending_unknown'))`;
+    AND submitted.status IN ${SUBMITTED_TARGET_STATUSES})`;
 
 function attachmentUrl(postId: string, version: number, attachment: string): string {
   return `/api/posts/${postId}/image?v=${version}&attachment=${attachment}`;
@@ -378,6 +382,22 @@ export interface PostListFilters {
 /** mysql2 only accepts these scalar types, so filter builders stay on this union. */
 type SqlValue = string | number;
 
+function targetFilterArguments(platform: string, integrationId: string, submitted = false): [string, ...SqlValue[]] {
+  const conditions = ["t.post_id = r.id"];
+  const values: SqlValue[] = [];
+  if (submitted) conditions.push("t.snapshot_version = r.version", `t.status IN ${SUBMITTED_TARGET_STATUSES}`);
+  if (platform) {
+    const identifiers = getSocialAccountIdentifiers(platform);
+    conditions.push(`t.platform IN (${identifiers.map(() => "?").join(",")})`);
+    values.push(...identifiers);
+  }
+  if (integrationId) {
+    conditions.push("t.integration_id = ?");
+    values.push(integrationId);
+  }
+  return [conditions.join(" AND "), ...values];
+}
+
 function filterArguments(filters: PostListFilters): [string, ...SqlValue[]] {
   const databaseFilters: SqlValue[] = [];
   const conditions: string[] = [];
@@ -387,14 +407,10 @@ function filterArguments(filters: PostListFilters): [string, ...SqlValue[]] {
     conditions.push("(LOCATE(?, r.title) > 0 OR LOCATE(?, r.excerpt) > 0)");
     databaseFilters.push(search, search);
   }
-  if (filters.platform) {
-    const platforms = filters.platform === "linkedin" ? ["linkedin", "linkedin-page"] : [filters.platform];
-    conditions.push(`EXISTS (SELECT 1 FROM post_targets tp WHERE tp.post_id = r.id AND tp.platform IN (${platforms.map(() => "?").join(",")}))`);
-    databaseFilters.push(...platforms);
-  }
-  if (filters.integrationId) {
-    conditions.push("EXISTS (SELECT 1 FROM post_targets ti WHERE ti.post_id = r.id AND ti.integration_id = ?)");
-    databaseFilters.push(filters.integrationId);
+  if (filters.platform || filters.integrationId) {
+    const [targetConditions, ...values] = targetFilterArguments(filters.platform, filters.integrationId, filters.submitted);
+    conditions.push(`EXISTS (SELECT 1 FROM post_targets t WHERE ${targetConditions})`);
+    databaseFilters.push(...values);
   }
   if (filters.submitted && filters.submitter) {
     conditions.push("r.owner_user_id = ?");
@@ -407,12 +423,32 @@ function filterArguments(filters: PostListFilters): [string, ...SqlValue[]] {
   return [conditions.join(" AND "), ...databaseFilters];
 }
 
-export async function listManualPosts(ownerUserId: string, filters: PostListFilters): Promise<{ items: ManualPostListItem[]; total: number; counts: PostsCounts }> {
+async function listTeamPostFilterOptions(platform: string, submitter: string): Promise<TeamPostFilterOptions> {
+  const [conditions, ...values] = targetFilterArguments(platform, "", true);
+  const [rows] = await database().execute<(RowDataPacket & { submitter_id: string; account_id: string | null })[]>(
+    `SELECT DISTINCT r.owner_user_id AS submitter_id,
+            CASE WHEN r.owner_user_id = ? THEN t.integration_id END AS account_id
+       FROM posts r JOIN post_targets t ON ${conditions}
+      ${platform ? "" : "WHERE r.owner_user_id = ?"}`,
+    [submitter, ...values, ...(platform ? [] : [submitter])]
+  );
+  const submitterIds = new Set<string>();
+  const accountIds = new Set<string>();
+  for (const row of rows) {
+    submitterIds.add(row.submitter_id);
+    if (row.account_id) accountIds.add(row.account_id);
+  }
+  return { submitterIds: [...submitterIds], accountIds: [...accountIds] };
+}
+
+export async function listManualPosts(ownerUserId: string, filters: PostListFilters): Promise<{
+  items: ManualPostListItem[]; total: number; counts: PostsCounts; filterOptions?: TeamPostFilterOptions;
+}> {
   const counts: PostsCounts = emptyCounts();
   const cte = postStatusCte(filters.submitted);
   const scope = filters.submitted ? [] : [ownerUserId];
+  const [conditions, ...values] = filterArguments(filters);
   {
-    const [conditions, ...values] = filterArguments(filters);
     const [rows] = await database().execute<(RowDataPacket & { status: ManualPostStatus; total: number })[]>(
       `${cte}
        SELECT status, COUNT(*) AS total FROM post_status r
@@ -428,21 +464,24 @@ export async function listManualPosts(ownerUserId: string, filters: PostListFilt
   }
 
   const offset = (filters.page - 1) * filters.perPage;
-  const [conditions, ...values] = filterArguments(filters);
-  const [rows] = await database().execute<ListedPostRow[]>(
-    `${cte}
-     SELECT r.id, r.title, r.updated_at, r.created_at, r.excerpt, r.has_image, r.image_media_ids, r.has_video, r.target_count,
-            r.accepted_count, r.rejected_count, r.submitting_count, r.unsettled_count, r.unknown_count, r.platforms, r.status
-            ${filters.submitted ? ", r.version, r.published_count, r.publish_failed_count, u.display_name AS owner_name" : ""}
-       FROM post_status r${filters.submitted ? " JOIN users u ON u.id=r.owner_user_id" : ""}
-      WHERE ${conditions ? `(${conditions}) AND ` : ""}(? = 'all' OR r.status = ?)
-      ORDER BY r.updated_at DESC, r.id DESC
-      LIMIT ? OFFSET ?`,
-    [...scope, ...values, filters.status, filters.status, filters.perPage, offset]
-  );
+  const [[rows], filterOptions] = await Promise.all([
+    database().execute<ListedPostRow[]>(
+      `${cte}
+       SELECT r.id, r.title, r.updated_at, r.created_at, r.excerpt, r.has_image, r.image_media_ids, r.has_video, r.target_count,
+              r.accepted_count, r.rejected_count, r.submitting_count, r.unsettled_count, r.unknown_count, r.platforms, r.status
+              ${filters.submitted ? ", r.version, r.published_count, r.publish_failed_count, u.display_name AS owner_name" : ""}
+         FROM post_status r${filters.submitted ? " JOIN users u ON u.id=r.owner_user_id" : ""}
+        WHERE ${conditions ? `(${conditions}) AND ` : ""}(? = 'all' OR r.status = ?)
+        ORDER BY r.updated_at DESC, r.id DESC
+        LIMIT ? OFFSET ?`,
+      [...scope, ...values, filters.status, filters.status, filters.perPage, offset]
+    ),
+    filters.submitted && (filters.platform || filters.submitter)
+      ? listTeamPostFilterOptions(filters.platform, filters.submitter ?? "") : undefined
+  ]);
   const items = rows.map(row => toListItem(row, filters.submitted === true));
   const total = filters.status === "all" ? counts.all : counts[filters.status];
-  return { items, total, counts };
+  return { items, total, counts, ...(filterOptions ? { filterOptions } : {}) };
 }
 
 export type PostAccountSnapshot = { integrationId: string; platform: string; accountName: string };

@@ -137,6 +137,7 @@ function createHarness() {
   const imageUploads = loadModule("../src/lib/image-uploads.ts", { "@/lib/project-db": { database: () => pool } });
   const storage = loadModule("../src/lib/posts.ts", {
     "@/lib/project-db": { database: () => pool }, "./post-types": postTypes, "@/lib/video-uploads": videoUploads,
+    "./social-account-platform": loadModule("../src/lib/social-account-platform.ts"),
     "@/lib/image-uploads": imageUploads
   });
   const dependencies = {

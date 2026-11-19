@@ -91,7 +91,8 @@ export async function GET(request: NextRequest) {
       perPage,
       ...(submitted ? { submitted, submitter } : {})
     });
-    return json({ enabled: true, posts: result.items, total: result.total, page, perPage, counts: result.counts });
+    return json({ enabled: true, posts: result.items, total: result.total, page, perPage, counts: result.counts,
+      filterOptions: result.filterOptions });
   } catch (error) {
     console.error("[posts] list failed", error);
     return failure("Posts storage is unavailable. Refresh and try again.", 503, "STORAGE_UNAVAILABLE");

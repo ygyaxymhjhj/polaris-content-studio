@@ -1353,9 +1353,23 @@ try {
   assert.deepEqual(errors, []);
 
   const teamId = '55555555-5555-4555-8555-555555555555';
+  const untitledExcerpt = 'WHY CYPRUS? An interview about market opportunities and the people behind them. '.repeat(5).trim();
+  const teamPosts = [
+    { id: teamId, title: 'Team submission', excerpt: 'Submitted version' },
+    { id: 'text-post', title: ' ', excerpt: untitledExcerpt, hasVideo: true },
+    { id: 'image-post', title: '', excerpt: '', hasImage: true, imageUrl: `data:image/png;base64,${imageBuffer.toString('base64')}` },
+    { id: 'video-post', title: '', excerpt: ' ', hasVideo: true }
+  ].map(post => ({
+    ownerName: 'Team member', status: 'attention', platforms: ['x', 'linkedin'], targetCount: 2,
+    acceptedCount: 2, publishedCount: 1, publishFailedCount: 1, updatedAt: new Date().toISOString(), ...post
+  }));
   const memberId = '66666666-6666-4666-8666-666666666666';
+  const otherMemberId = '77777777-7777-4777-8777-777777777777';
   const teamRequests = [];
-  await page.route('**/api/auth/users', route => route.fulfill({ json: { users: [{ id: memberId, displayName: 'Team member', username: 'member' }] } }));
+  await page.route('**/api/auth/users', route => route.fulfill({ json: { users: [
+    { id: memberId, displayName: 'Team member', username: 'member' },
+    { id: otherMemberId, displayName: 'Other member', username: 'other' }
+  ] } }));
   await page.route('**/api/admin/publishes?*', route => route.fulfill({ json: {
     publishes: [{ id: 'ai-audit', platform: 'x', accountName: 'AI desk', submitter: 'Team member', status: 'published' }], hasNext: false
   } }));
@@ -1371,21 +1385,69 @@ try {
         { integrationId: 'channel-linkedin', platform: 'linkedin', accountName: 'Company page', status: 'accepted', publicationState: 'ERROR', publicationError: 'Platform rejected the post' }
       ]
     } } });
+    const platform = url.searchParams.get('platform');
+    const submitter = url.searchParams.get('submitter');
     return route.fulfill({ json: {
-      posts: [{ id: teamId, title: 'Team submission', excerpt: 'Submitted version', ownerName: 'Team member', status: 'attention',
-        platforms: ['x', 'linkedin'], targetCount: 2, acceptedCount: 2, publishedCount: 1, publishFailedCount: 1, updatedAt: new Date().toISOString() }],
-      total: 1, counts: { all: 1, draft: 0, pushing: 0, pushed: 0, attention: 1 }
+      filterOptions: platform || submitter ? {
+        submitterIds: platform === 'x' ? [memberId] : [memberId, otherMemberId],
+        accountIds: submitter ? ['channel-x', 'channel-linkedin'].filter(id => !platform || id === `channel-${platform}`) : []
+      } : undefined,
+      posts: teamPosts,
+      total: teamPosts.length, counts: { all: teamPosts.length, draft: 0, pushing: 0, pushed: 0, attention: teamPosts.length }
     } });
   });
   await page.goto(`${origin}/?list=1&admin=1`);
   const teamRow = page.getByRole('button', { name: 'Open post: Team submission', exact: true });
   await teamRow.waitFor();
   assert.match(await teamRow.innerText(), /Submitted by: Team member[\s\S]*Published: 1[\s\S]*Publish failed: 1/);
+  assert.equal(await teamRow.locator('.posts-row-excerpt').textContent(), 'Submitted version');
+  const untitledRow = page.getByRole('button', { name: /^Open post: WHY CYPRUS\?/ });
+  const preview = untitledRow.locator('.posts-row-preview');
+  assert.equal(await preview.textContent(), untitledExcerpt);
+  assert.equal(await untitledRow.locator('.posts-row-excerpt').count(), 0, 'the preview appears once');
+  assert.equal(await page.getByText('Untitled post', { exact: true }).count(), 0);
+  for (const label of ['Image post', 'Video post']) {
+    const mediaRow = page.getByRole('button', { name: `Open post: ${label}`, exact: true });
+    assert.equal(await mediaRow.getByText(label, { exact: true }).count(), 1);
+    assert.equal(await mediaRow.getByText('No text yet', { exact: true }).count(), 0);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await preview.evaluate(node => {
+    const lineHeight = parseFloat(getComputedStyle(node).lineHeight);
+    return Math.round(node.clientHeight / lineHeight);
+  }), 2, 'the long preview is limited to two lines on mobile');
+  await page.setViewportSize({ width: 1280, height: 900 });
   assert.equal(await page.getByRole('tab', { name: /Local drafts/ }).count(), 0);
   assert.equal(await page.getByRole('button', { name: 'Copy as a new draft' }).count(), 0);
-  const filtered = page.waitForRequest(request => new URL(request.url()).searchParams.get('submitter') === memberId);
-  await page.getByRole('combobox', { name: 'Submitted by' }).selectOption(memberId);
+  const platformFilter = page.getByRole('combobox', { name: 'Platform', exact: true });
+  const accountFilter = page.getByRole('combobox', { name: 'Account', exact: true });
+  const submitterFilter = page.getByRole('combobox', { name: 'Submitted by', exact: true });
+  const optionValues = select => select.locator('option:not([hidden])').evaluateAll(options => options.map(option => option.value));
+  await submitterFilter.locator(`option[value="${otherMemberId}"]`).waitFor({ state: 'attached' });
+  await platformFilter.selectOption('x');
+  await submitterFilter.locator(`option[value="${memberId}"]`).waitFor({ state: 'attached' });
+  assert.deepEqual(await optionValues(accountFilter), ['', 'channel-x']);
+  assert.deepEqual(await optionValues(submitterFilter), ['', memberId]);
+  await accountFilter.selectOption('channel-x');
+  const filtered = page.waitForResponse(response => {
+    const params = new URL(response.url()).searchParams;
+    return params.get('submitter') === memberId && params.get('platform') === 'x' && params.get('account') === 'channel-x';
+  });
+  await submitterFilter.selectOption(memberId);
   await filtered;
+  const switched = page.waitForResponse(response => {
+    const params = new URL(response.url()).searchParams;
+    return params.get('submitter') === memberId && params.get('platform') === 'linkedin' && !params.has('account');
+  });
+  await platformFilter.selectOption('linkedin');
+  await switched;
+  await accountFilter.locator('option[value="channel-linkedin"]').waitFor({ state: 'attached' });
+  assert.deepEqual(await optionValues(accountFilter), ['', 'channel-linkedin']);
+  assert.equal(await accountFilter.inputValue(), '', 'changing platforms clears an incompatible account');
+  assert.equal(await submitterFilter.inputValue(), memberId, 'changing platforms keeps the chosen submitter');
+  await platformFilter.selectOption('');
+  await accountFilter.locator('option[value="channel-x"]').waitFor({ state: 'attached' });
+  assert.deepEqual((await optionValues(accountFilter)).sort(), ['', 'channel-linkedin', 'channel-x']);
   await teamRow.click();
   await page.getByText('Read only', { exact: true }).waitFor();
   await page.getByText('Platform rejected the post', { exact: true }).waitFor();

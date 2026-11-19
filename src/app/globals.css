@@ -1058,6 +1058,20 @@ html[lang="vi"] .topbar .system-status { display: none; }
 .posts-row-body { display: grid; gap: 6px; min-width: 0; flex: 1; }
 .posts-row-title-line { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .posts-row-title-line strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.posts-row-summary { align-items: flex-start; justify-content: space-between; }
+.posts-row-preview {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-align: start;
+  color: var(--text-strong);
+  font-size: 13px;
+  line-height: 1.5;
+}
 .posts-status-pill { flex: 0 0 auto; border-radius: 9px; padding: 3px 8px; font: 9px "DM Mono", monospace; letter-spacing: .04em; text-transform: uppercase; }
 .posts-status-pill.draft { color: var(--text-muted); background: var(--surface-muted); }
 .posts-status-pill.pushing { color: var(--warn-text); background: var(--warn-surface); }

@@ -67,6 +67,7 @@ function createStorageHarness(expectedTargets) {
   const storage = loadModule("../src/lib/posts.ts", {
     "@/lib/project-db": { database: () => ({ execute, getConnection: async () => connection }) },
     "./post-types": postTypes,
+    "./social-account-platform": loadModule("../src/lib/social-account-platform.ts"),
     "./image-types": loadModule("../src/lib/image-types.ts"),
     "@/lib/image-uploads": { getImageUploads: async (_owner, ids) => { assert.deepEqual(ids, []); return []; } },
     "@/lib/video-uploads": { getVideoUpload: async () => { throw new Error("Legacy posts must not query video uploads"); } }
@@ -113,6 +114,7 @@ test("the list exposes deletion for local drafts and protects every frozen targe
   const storage = loadModule("../src/lib/posts.ts", {
     "@/lib/project-db": { database: () => ({ execute }) },
     "./post-types": postTypes,
+    "./social-account-platform": loadModule("../src/lib/social-account-platform.ts"),
     "./image-types": loadModule("../src/lib/image-types.ts"),
     "@/lib/image-uploads": { getImageUploads: async (_owner, ids) => { assert.deepEqual(ids, []); return []; } },
     "@/lib/video-uploads": { getVideoUpload: async () => { throw new Error("Legacy posts must not query video uploads"); } }

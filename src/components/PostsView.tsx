@@ -19,13 +19,15 @@ import { useTranslation } from "@/lib/i18n";
 import AdminPublishHistory from "@/components/AdminPublishHistory";
 import SubmittedPostView from "@/components/SubmittedPostView";
 import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
+import { getSocialAccountIdentifiers } from "@/lib/social-account-platform";
 import {
   POST_STATUS_LABEL,
   formatPostTimestamp,
   type ManualPostListItem,
   type ManualPostStatus,
   type PostsCounts,
-  type PostsListResponse
+  type PostsListResponse,
+  type TeamPostFilterOptions
 } from "@/lib/post-types";
 
 const PER_PAGE = 20;
@@ -118,6 +120,7 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
   const [account, setAccount] = useState("");
   const [submitter, setSubmitter] = useState("");
   const [submitters, setSubmitters] = useState<{ id: string; displayName: string; username: string }[]>([]);
+  const [filterOptions, setFilterOptions] = useState<(TeamPostFilterOptions & { platform: string; submitter: string }) | null>(null);
 
   useEffect(() => {
     if (!submitted) return;
@@ -169,12 +172,14 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
           setCounts({ all: 0, draft: 0, pushing: 0, pushed: 0, attention: 0 });
           setTotal(0);
           setSubmitters([]);
+          setFilterOptions(null);
         }
         throw new Error(data.error || "The posts list could not be loaded.");
       }
       setPosts(Array.isArray(data.posts) ? data.posts : []);
       setCounts(data.counts || { all: 0, draft: 0, pushing: 0, pushed: 0, attention: 0 });
       setTotal(Number(data.total) || 0);
+      setFilterOptions(data.filterOptions ? { ...data.filterOptions, platform, submitter } : null);
       setError("");
     } catch (loadError) {
       if (sequence !== requestSequence.current) return;
@@ -255,10 +260,25 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
     }
   }
 
-  const accountOptions = useMemo(
-    () => [...accounts].sort((a, b) => a.name.localeCompare(b.name)),
-    [accounts]
-  );
+  function changePlatform(nextPlatform: string) {
+    setPlatform(nextPlatform);
+    if (nextPlatform && account) {
+      const identifiers = getSocialAccountIdentifiers(nextPlatform);
+      if (!accounts.some(option => option.id === account && identifiers.includes(option.identifier))) setAccount("");
+    }
+  }
+
+  const platformAccounts = useMemo(() => {
+    const identifiers = getSocialAccountIdentifiers(platform);
+    return accounts.filter(option => !platform || identifiers.includes(option.identifier))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [accounts, platform]);
+  const platformOptions = filterOptions?.platform === platform ? filterOptions : null;
+  const submitterIds = platform ? new Set(platformOptions?.submitterIds) : null;
+  const accountIds = submitter ? new Set(platformOptions?.submitter === submitter ? platformOptions.accountIds : []) : null;
+  // Keep an explicit selection visible in the closed control even if the combination yields no posts.
+  const accountOptions = platformAccounts.filter(option => !accountIds || accountIds.has(option.id) || option.id === account);
+  const submitterOptions = submitters.filter(user => !submitterIds || submitterIds.has(user.id) || user.id === submitter);
 
   return (
     <section className="posts-view" aria-labelledby="posts-title">
@@ -307,7 +327,7 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
           </label>
           <label className="posts-select">
             <span className="sr-only">{t("Platform")}</span>
-            <select value={platform} onChange={(event) => setPlatform(event.target.value)} aria-label={t("Platform")}>
+            <select value={platform} onChange={(event) => changePlatform(event.target.value)} aria-label={t("Platform")}>
               <option value="">{t("All platforms")}</option>
               {Object.entries(PLATFORM_META).map(([key, meta]) => (
                 <option key={key} value={key}>{t(meta.label)}</option>
@@ -319,7 +339,7 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
             <select value={account} onChange={(event) => setAccount(event.target.value)} aria-label={t("Account")} disabled={accountsLoading && !accounts.length}>
               <option value="">{t("All accounts")}</option>
               {accountOptions.map((option) => (
-                <option key={option.id} value={option.id}>{option.name}</option>
+                <option key={option.id} value={option.id} hidden={accountIds !== null && !accountIds.has(option.id)}>{option.name}</option>
               ))}
             </select>
           </label>
@@ -328,7 +348,11 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
               <span className="sr-only">{t("Submitted by")}</span>
               <select value={submitter} onChange={event => setSubmitter(event.target.value)}>
                 <option value="">{t("All submitters")}</option>
-                {submitters.map(user => <option key={user.id} value={user.id}>{user.displayName} ({user.username})</option>)}
+                {submitterOptions.map(user => (
+                  <option key={user.id} value={user.id} hidden={submitterIds !== null && !submitterIds.has(user.id)}>
+                    {user.displayName} ({user.username})
+                  </option>
+                ))}
               </select>
             </label>
           )}
@@ -363,52 +387,58 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
         </div>
       ) : posts.length ? (
         <div className="posts-list">
-          {posts.map((post) => (
-            <article className="posts-row" key={post.id}>
-              <button type="button" className="posts-row-open" onClick={() => onOpenPost(post.id)} aria-label={`${t("Open post")}: ${post.title || post.excerpt.slice(0, 60)}`}>
-                <span className="posts-row-thumb">
-                  {post.hasVideo ? <Video size={24} aria-label={t("Post video")} /> : post.hasImage ? (
-                    <img src={post.imageUrl || `/api/posts/${post.id}/image?size=thumb&v=${post.imageVersion}`} alt="" loading="lazy" />
-                  ) : (
-                    <ImageOff size={17} aria-hidden="true" />
-                  )}
-                  {(post.imageCount ?? 0) > 1 && <span className="posts-platform-mark" aria-label={`${post.imageCount} ${t("images")}`}>{post.imageCount}</span>}
-                </span>
-                <span className="posts-row-body">
-                  <span className="posts-row-title-line">
-                    <strong>{post.title || t("Untitled post")}</strong>
-                    <span className={`posts-status-pill ${post.status}${(post.rejectedCount ?? 0) > 0 ? " rejected" : ""}`}>
-                      {t((post.rejectedCount ?? 0) > 0 ? "Review rejected" : POST_STATUS_LABEL[post.status])}
+          {posts.map((post) => {
+            const title = post.title.trim();
+            const excerpt = post.excerpt.trim();
+            const preview = title ? "" : excerpt;
+            const label = title || preview.slice(0, 60) || t(post.hasVideo ? "Video post" : post.hasImage ? "Image post" : "No text yet");
+            return (
+              <article className="posts-row" key={post.id}>
+                <button type="button" className="posts-row-open" onClick={() => onOpenPost(post.id)} aria-label={`${t("Open post")}: ${label}`}>
+                  <span className="posts-row-thumb">
+                    {post.hasVideo ? <Video size={24} aria-label={t("Post video")} /> : post.hasImage ? (
+                      <img src={post.imageUrl || `/api/posts/${post.id}/image?size=thumb&v=${post.imageVersion}`} alt="" loading="lazy" />
+                    ) : (
+                      <ImageOff size={17} aria-hidden="true" />
+                    )}
+                    {(post.imageCount ?? 0) > 1 && <span className="posts-platform-mark" aria-label={`${post.imageCount} ${t("images")}`}>{post.imageCount}</span>}
+                  </span>
+                  <span className="posts-row-body">
+                    <span className="posts-row-title-line posts-row-summary">
+                      {preview ? <span className="posts-row-preview" dir="auto">{preview}</span> : <strong>{label}</strong>}
+                      <span className={`posts-status-pill ${post.status}${(post.rejectedCount ?? 0) > 0 ? " rejected" : ""}`}>
+                        {t((post.rejectedCount ?? 0) > 0 ? "Review rejected" : POST_STATUS_LABEL[post.status])}
+                      </span>
+                    </span>
+                    {title && excerpt && <span className="posts-row-excerpt">{excerpt}</span>}
+                    <span className="posts-row-meta">
+                      <PlatformMarks platforms={post.platforms} />
+                      <span className="posts-row-progress">
+                        <Send size={12} aria-hidden="true" />
+                        {post.targetCount ? `${t("Pushed")} ${post.acceptedCount} / ${post.targetCount} ${t("accounts")}` : t("No accounts selected")}
+                      </span>
+                      {submitted && <>
+                        <span>{t("Submitted by")}: {post.ownerName || "—"}</span>
+                        <span>{t("Published")}: {post.publishedCount ?? 0}</span>
+                        <span>{t("Publish failed")}: {post.publishFailedCount ?? 0}</span>
+                      </>}
+                      <span className="posts-row-time">{t("Updated")} {formatPostTimestamp(post.updatedAt)}</span>
                     </span>
                   </span>
-                  <span className="posts-row-excerpt">{post.excerpt || t("No text yet")}</span>
-                  <span className="posts-row-meta">
-                    <PlatformMarks platforms={post.platforms} />
-                    <span className="posts-row-progress">
-                      <Send size={12} aria-hidden="true" />
-                      {post.targetCount ? `${t("Pushed")} ${post.acceptedCount} / ${post.targetCount} ${t("accounts")}` : t("No accounts selected")}
-                    </span>
-                    {submitted && <>
-                      <span>{t("Submitted by")}: {post.ownerName || "—"}</span>
-                      <span>{t("Published")}: {post.publishedCount ?? 0}</span>
-                      <span>{t("Publish failed")}: {post.publishFailedCount ?? 0}</span>
-                    </>}
-                    <span className="posts-row-time">{t("Updated")} {formatPostTimestamp(post.updatedAt)}</span>
-                  </span>
-                </span>
-              </button>
-              {!submitted && <div className="posts-row-actions">
-                <button type="button" className="icon-button" title={t("Copy as a new draft")} aria-label={t("Copy as a new draft")} disabled={busyPostId === post.id} onClick={() => void duplicatePost(post)}>
-                  {busyPostId === post.id ? <Loader2 className="spin" size={15} /> : <Copy size={15} />}
                 </button>
-                {post.deletable && (
-                  <button type="button" className="secondary-button danger" disabled={Boolean(busyPostId)} onClick={() => void deletePost(post)}>
-                    <Trash2 size={15} aria-hidden="true" /> {t("Delete local draft")}
+                {!submitted && <div className="posts-row-actions">
+                  <button type="button" className="icon-button" title={t("Copy as a new draft")} aria-label={t("Copy as a new draft")} disabled={busyPostId === post.id} onClick={() => void duplicatePost(post)}>
+                    {busyPostId === post.id ? <Loader2 className="spin" size={15} /> : <Copy size={15} />}
                   </button>
-                )}
-              </div>}
-            </article>
-          ))}
+                  {post.deletable && (
+                    <button type="button" className="secondary-button danger" disabled={Boolean(busyPostId)} onClick={() => void deletePost(post)}>
+                      <Trash2 size={15} aria-hidden="true" /> {t("Delete local draft")}
+                    </button>
+                  )}
+                </div>}
+              </article>
+            );
+          })}
         </div>
       ) : (
         <div className="posts-empty">
