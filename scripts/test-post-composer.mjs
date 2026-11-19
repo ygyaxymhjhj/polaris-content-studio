@@ -1424,6 +1424,23 @@ try {
   const submitterFilter = page.getByRole('combobox', { name: 'Submitted by', exact: true });
   const optionValues = select => select.locator('option:not([hidden])').evaluateAll(options => options.map(option => option.value));
   await submitterFilter.locator(`option[value="${otherMemberId}"]`).waitFor({ state: 'attached' });
+  const searchFilter = page.locator('.posts-search');
+  const dateFilter = page.getByRole('combobox', { name: 'Updated', exact: true });
+  const filterPositions = () => Promise.all([searchFilter, submitterFilter, platformFilter, accountFilter, dateFilter]
+    .map(control => control.boundingBox()));
+  await page.setViewportSize({ width: 1024, height: 768 });
+  const [searchBox, ...desktopFilters] = await filterPositions();
+  assert.ok(desktopFilters.every((box, index) => box.y === searchBox.y && box.x > (desktopFilters[index - 1] ?? searchBox).x));
+  assert.ok(desktopFilters.every(box => box.width < searchBox.width));
+  await page.setViewportSize({ width: 768, height: 768 });
+  const [tabletSearch, ...tabletFilters] = await filterPositions();
+  assert.ok(tabletFilters.every(box => box.y === tabletFilters[0].y && box.y > tabletSearch.y));
+  await page.setViewportSize({ width: 390, height: 844 });
+  const [, mobileSubmitter, mobilePlatform, mobileAccount, mobileDate] = await filterPositions();
+  assert.equal(mobileSubmitter.y, mobilePlatform.y);
+  assert.equal(mobileAccount.y, mobileDate.y);
+  assert.ok(mobileAccount.y > mobileSubmitter.y);
+  await page.setViewportSize({ width: 1280, height: 900 });
   await platformFilter.selectOption('x');
   await submitterFilter.locator(`option[value="${memberId}"]`).waitFor({ state: 'attached' });
   assert.deepEqual(await optionValues(accountFilter), ['', 'channel-x']);

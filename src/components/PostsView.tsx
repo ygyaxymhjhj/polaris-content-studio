@@ -279,6 +279,7 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
   // Keep an explicit selection visible in the closed control even if the combination yields no posts.
   const accountOptions = platformAccounts.filter(option => !accountIds || accountIds.has(option.id) || option.id === account);
   const submitterOptions = submitters.filter(user => !submitterIds || submitterIds.has(user.id) || user.id === submitter);
+  const showSubmitterFilter = submitted && submitters.length > 0;
 
   return (
     <section className="posts-view" aria-labelledby="posts-title">
@@ -314,7 +315,7 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
           ))}
         </div>
 
-        <div className="posts-filters">
+        <div className={`posts-filters${showSubmitterFilter ? " posts-filters-team" : ""}`}>
           <label className="posts-search">
             <Search size={15} aria-hidden="true" />
             <input
@@ -325,6 +326,19 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
               aria-label={t("Search title or text")}
             />
           </label>
+          {showSubmitterFilter && (
+            <label className="posts-select">
+              <span className="sr-only">{t("Submitted by")}</span>
+              <select value={submitter} onChange={event => setSubmitter(event.target.value)}>
+                <option value="">{t("All submitters")}</option>
+                {submitterOptions.map(user => (
+                  <option key={user.id} value={user.id} hidden={submitterIds !== null && !submitterIds.has(user.id)}>
+                    {user.displayName} ({user.username})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="posts-select">
             <span className="sr-only">{t("Platform")}</span>
             <select value={platform} onChange={(event) => changePlatform(event.target.value)} aria-label={t("Platform")}>
@@ -343,19 +357,6 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
               ))}
             </select>
           </label>
-          {submitted && submitters.length > 0 && (
-            <label className="posts-select">
-              <span className="sr-only">{t("Submitted by")}</span>
-              <select value={submitter} onChange={event => setSubmitter(event.target.value)}>
-                <option value="">{t("All submitters")}</option>
-                {submitterOptions.map(user => (
-                  <option key={user.id} value={user.id} hidden={submitterIds !== null && !submitterIds.has(user.id)}>
-                    {user.displayName} ({user.username})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
           <label className="posts-select">
             <span className="sr-only">{t("Updated")}</span>
             <select value={within} onChange={(event) => setWithin(event.target.value)} aria-label={t("Updated")}>
