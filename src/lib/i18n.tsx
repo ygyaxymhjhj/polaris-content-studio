@@ -149,7 +149,7 @@ const messages: Record<string, [string, string]> = {
   "Video validation is unavailable. Ask an administrator to check the server.": ["视频校验不可用，请联系管理员检查服务器。", "Không thể kiểm tra video. Nhờ quản trị viên kiểm tra máy chủ."],
   "This platform requires an image or MP4 video.": ["此平台需要图片或 MP4 视频。", "Nền tảng này yêu cầu ảnh hoặc video MP4."],
   "TikTok video title": ["TikTok 视频标题", "Tiêu đề video TikTok"],
-  "TikTok posts use private Direct Post while the app is in Sandbox or pending audit. A video title is optional and limited to 90 characters.": ["应用处于 Sandbox 或尚未通过审核时，TikTok 使用私密 Direct Post。视频标题可选，最多 90 个字符。", "Khi ứng dụng ở Sandbox hoặc chưa qua kiểm duyệt, TikTok dùng Direct Post riêng tư. Tiêu đề video là tùy chọn và tối đa 90 ký tự."],
+  "TikTok posts use public Direct Post by default. Sandbox or unaudited TikTok apps may still force private visibility. A video title is optional and limited to 90 characters.": ["TikTok 默认使用公开 Direct Post。Sandbox 或未审核的 TikTok 应用仍可能强制设为私密。视频标题可选，最多 90 个字符。", "TikTok mặc định dùng Direct Post công khai. Ứng dụng TikTok ở Sandbox hoặc chưa được kiểm duyệt vẫn có thể buộc nội dung ở chế độ riêng tư. Tiêu đề video là tùy chọn và tối đa 90 ký tự."],
   "TikTok requires an MP4 video.": ["TikTok 需要上传 MP4 视频。", "TikTok yêu cầu video MP4."],
   "Add post text before submitting to Postiz.": ["提交到 Postiz 前请先填写文案。", "Hãy thêm nội dung trước khi gửi tới Postiz."],
   "TikTok requires an MP4 video and does not support images.": ["TikTok 需要 MP4 视频，不支持图片。", "TikTok yêu cầu video MP4 và không hỗ trợ ảnh."],

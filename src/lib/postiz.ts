@@ -556,7 +556,7 @@ function draftPayload(req: PostizPublishRequest, images: Array<{ id: string; pat
       ? {
           __type: "tiktok",
           title: req.title?.trim() || "",
-          privacy_level: "SELF_ONLY",
+          privacy_level: "PUBLIC_TO_EVERYONE",
           duet: false,
           stitch: false,
           comment: false,

@@ -777,7 +777,7 @@ export default function PostEditorView({
                 <span id="post-editor-video-title-label">{t(targets.some(target => target.platform === "tiktok") ? "TikTok video title" : "YouTube video title")}</span>
                 <input id="post-editor-video-title" value={title} maxLength={targets.some(target => target.platform === "tiktok") ? 90 : 200} disabled={controlsLocked} aria-labelledby="post-editor-video-title-label" aria-describedby="post-editor-video-note"
                   onChange={event => setTitle(event.target.value)} />
-                <small id="post-editor-video-note">{t(targets.some(target => target.platform === "tiktok") ? "TikTok posts use private Direct Post while the app is in Sandbox or pending audit. A video title is optional and limited to 90 characters." : "YouTube videos are public by default when published. Saving a draft does not publish the video.")}</small>
+                <small id="post-editor-video-note">{t(targets.some(target => target.platform === "tiktok") ? "TikTok posts use public Direct Post by default. Sandbox or unaudited TikTok apps may still force private visibility. A video title is optional and limited to 90 characters." : "YouTube videos are public by default when published. Saving a draft does not publish the video.")}</small>
               </label>
             )}
             <label className="post-composer-sr-only" htmlFor="post-editor-content">{t("Post text")}</label>
