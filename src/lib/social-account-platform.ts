@@ -8,7 +8,8 @@ const accountPlatforms = new Map<string, Platform>([
   ["linkedin", "linkedin"],
   ["linkedin-page", "linkedin"],
   ["instagram", "instagram"],
-  ["instagram-standalone", "instagram"]
+  ["instagram-standalone", "instagram"],
+  ["tiktok", "tiktok"]
 ]);
 
 export function getSocialAccountPlatform(identifier: string): Platform | null {

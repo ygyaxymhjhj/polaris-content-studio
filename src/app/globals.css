@@ -643,6 +643,12 @@ html[lang="vi"] .topbar .system-status { display: none; }
 .ig-square { aspect-ratio: 1 / 1; object-fit: cover; }
 .ig-left-actions { display: flex; align-items: center; gap: 14px; }
 .ig-actions { border: 0; padding-top: 4px; padding-bottom: 8px; color: #262626; }
+.tiktok-avatar { background: linear-gradient(135deg, #25f4ee, #111 48%, #fe2c55); }
+.preview-card-tiktok { max-width: 360px; margin: 0 auto; padding: 4px 0 2px; }
+.tiktok-media { min-height: 280px; background: #111; border-color: #222; }
+.tiktok-media .mock-video { max-height: 420px; min-height: 280px; }
+.tiktok-caption { margin: 2px 0 12px; color: #18181b; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tiktok-actions { color: #27272a; }
 .ig-caption-block { font-size: 12px; line-height: 1.5; color: #262626; }
 .ig-bold-handle { font-weight: 700; margin-right: 4px; }
 .ig-slide-card { padding: 24px 20px; background: #1c1c1e; color: #fff; min-height: 220px; display: flex; flex-direction: column; justify-content: space-between; border-radius: 8px; position: relative; }

@@ -90,6 +90,12 @@ export function starterAssets(config: ProjectConfig, analysis: SourceAnalysis, p
         meta = { post };
         break;
       }
+      case "tiktok":
+        assetType = "short_post";
+        content = [title, all, cta].filter(Boolean).join("\n\n");
+        meta = { visualBrief: label.visual };
+        additionalRiskFlags.push("TikTok requires an MP4 video attachment before publishing.");
+        break;
       case "instagram": {
         assetType = "short_post";
         // Fit whole reviewed statements first; never cut a number, sentence or URL to meet the cap.

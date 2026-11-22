@@ -26,6 +26,7 @@ import {
   isTargetSetEditable,
   platformRuleFor,
   publishScheduleError,
+  tiktokPostError,
   youtubePostError,
   type ManualPostDetail,
   type PostPublishMode,
@@ -639,6 +640,7 @@ export default function PostEditorView({
     const imageError = imageSelectionError(target.platform, imageCount, Boolean(currentVideoId));
     if (imageError) return t(imageError);
     if (target.platform === "youtube") return t(youtubePostError(editable ? title : post?.title, editable ? content : post?.content ?? content, Boolean(editable ? videoMediaId : post?.videoMediaId)));
+    if (target.platform === "tiktok") return t(tiktokPostError(editable ? title : post?.title, editable ? content : post?.content ?? content, Boolean(editable ? videoMediaId : post?.videoMediaId)));
     if (!trimmedContent) return t("Add post text before submitting.");
     const rule = platformRuleFor(target.platform);
     if (rule?.requiresImage && !hasMedia) return t("This platform requires an image or MP4 video.");
@@ -770,12 +772,12 @@ export default function PostEditorView({
       <div className="post-editor-columns">
         <div className="post-editor-column">
           <div className="post-composer-surface">
-            {targets.some(target => target.platform === "youtube") && (
+            {targets.some(target => target.platform === "youtube" || target.platform === "tiktok") && (
               <label className="field-label" htmlFor="post-editor-video-title">
-                <span id="post-editor-video-title-label">{t("YouTube video title")}</span>
-                <input id="post-editor-video-title" value={title} maxLength={200} disabled={controlsLocked} aria-labelledby="post-editor-video-title-label" aria-describedby="post-editor-video-note"
+                <span id="post-editor-video-title-label">{t(targets.some(target => target.platform === "tiktok") ? "TikTok video title" : "YouTube video title")}</span>
+                <input id="post-editor-video-title" value={title} maxLength={targets.some(target => target.platform === "tiktok") ? 90 : 200} disabled={controlsLocked} aria-labelledby="post-editor-video-title-label" aria-describedby="post-editor-video-note"
                   onChange={event => setTitle(event.target.value)} />
-                <small id="post-editor-video-note">{t("YouTube videos are public by default when published. Saving a draft does not publish the video.")}</small>
+                <small id="post-editor-video-note">{t(targets.some(target => target.platform === "tiktok") ? "TikTok posts use private Direct Post while the app is in Sandbox or pending audit. A video title is optional and limited to 90 characters." : "YouTube videos are public by default when published. Saving a draft does not publish the video.")}</small>
               </label>
             )}
             <label className="post-composer-sr-only" htmlFor="post-editor-content">{t("Post text")}</label>

@@ -10,7 +10,7 @@ import { recordSocialSubmission } from "@/lib/social-notifications";
 import { getVideoUpload } from "@/lib/video-uploads";
 import { getImageUploads } from "@/lib/image-uploads";
 import { areImageMediaIds, imageSelectionError } from "./image-types";
-import { publishScheduleError, type PostPublishMode } from "@/lib/post-types";
+import { publishScheduleError, tiktokPostError, type PostPublishMode } from "@/lib/post-types";
 import type { DraftSubmissionState, DraftSubmissionTask } from "./draft-submission-types";
 
 const utc = (date: Date) => date.toISOString().slice(0, 23).replace("T", " ");
@@ -153,6 +153,10 @@ export async function enqueueAssetSubmission(input: {
   if (!input.isAdmin && !isAccountAssignedTo(account, input.userId)) return { kind: "forbidden", message: "This social account is not assigned to you." };
   const mediaError = imageSelectionError(account?.provider || input.platform || "unknown", imageMediaIds?.length ?? Number(Boolean(imageUrl)), Boolean(input.videoMediaId));
   if (mediaError) return { kind: "validation", message: mediaError };
+  if ((account?.provider || input.platform || "").toLowerCase() === "tiktok") {
+    const contentError = tiktokPostError(undefined, input.content, Boolean(input.videoMediaId));
+    if (contentError) return { kind: "validation", message: contentError };
+  }
   const scope = ["asset", input.userId, input.projectId || null, input.assetId, input.integrationId];
   // Keep the legacy image/text digest unchanged so successful pre-video snapshots still deduplicate.
   const fingerprint = digest([...scope, input.content, imageUrl, input.expectedAuditId || null,

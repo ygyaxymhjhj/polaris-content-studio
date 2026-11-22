@@ -170,7 +170,7 @@ export function platformLabel(platform: string): string {
 }
 
 export function isSupportedPlatform(value: string): value is SocialPlatform {
-  return value === "facebook" || value === "threads" || value === "linkedin" || value === "x" || value === "instagram" || value === "youtube";
+  return value === "facebook" || value === "threads" || value === "linkedin" || value === "x" || value === "instagram" || value === "tiktok" || value === "youtube";
 }
 
 export const POST_CONTENT_MAX_LENGTH = 20000;
@@ -216,11 +216,21 @@ export const PLATFORM_POST_RULES: Record<SocialPlatform, { maxCharacters: number
   instagram: { maxCharacters: 2200, requiresImage: true },
   linkedin: { maxCharacters: 3000, requiresImage: false },
   facebook: { maxCharacters: 63206, requiresImage: false },
+  tiktok: { maxCharacters: 2200, requiresImage: false },
   youtube: { maxCharacters: 5000, requiresImage: false }
 };
 
 export function platformRuleFor(platform: string): { maxCharacters: number; requiresImage: boolean } | null {
   return isSupportedPlatform(platform) ? PLATFORM_POST_RULES[platform] : null;
+}
+
+export function tiktokPostError(title: string | undefined, content: string, hasVideo: boolean): string {
+  if (!hasVideo) return "TikTok requires an MP4 video.";
+  if (!content.trim()) return "Add post text before submitting to Postiz.";
+  const videoTitle = title?.trim() ?? "";
+  if (videoTitle.length > 90) return "TikTok video titles cannot exceed 90 characters.";
+  if (content.length > 2200) return "TikTok captions cannot exceed 2,200 characters.";
+  return "";
 }
 
 export function youtubePostError(title: string | undefined, content: string, hasVideo: boolean): string {

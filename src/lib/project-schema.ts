@@ -7,7 +7,7 @@ import { areImageMediaIds } from "./image-types";
 const str = z.string().max(150000);
 const imageUrl = z.string().max(MAX_IMAGE_DATA_URL_LENGTH);
 const strings = z.array(str).max(1000);
-const platform = z.enum(["facebook", "threads", "linkedin", "x", "instagram"]);
+const platform = z.enum(["facebook", "threads", "linkedin", "x", "instagram", "tiktok"]);
 const config = z.object({ name: str, title: str, category: str, language: z.enum(["en", "vi", "zh", "th"]), audience: str, cta: str, websiteUrl: str, sourceUrl: str, tone: str, publishDate: str, imageUrl: imageUrl.optional() });
 const fact = z.object({ id: str, type: z.enum(["claim", "number", "date", "entity", "quote"]), text: str, sourceExcerpt: str, sourceLocation: str, verified: z.boolean(), usableOnSocial: z.boolean(), riskLevel: z.enum(["low", "medium", "high"]) });
 const metadata = z.record(z.string(), z.unknown());
@@ -29,7 +29,7 @@ export const projectSchema = z.object({
   importedSource: z.object({ text: str, title: str.optional(), sourceUrl: str.optional(), canonical: str.optional(), imageUrl: imageUrl.optional() }).nullable(),
   editedConfig: z.array(z.enum(["name", "title", "category", "language", "audience", "cta", "websiteUrl", "sourceUrl", "tone", "publishDate", "imageUrl"])).max(20),
   analysis: z.object({ sourceReviewBasis: z.literal("team-reviewed-article").optional(), summaryShort: str, summaryLong: str, keyTerms: strings, riskFlags: strings, facts: z.array(fact).max(2000) }).nullable(),
-  assets: z.array(asset).max(200), selectedPlatforms: z.array(platform).max(5),
+  assets: z.array(asset).max(200), selectedPlatforms: z.array(platform).max(6),
   threads: z.record(z.string(), z.array(z.object({ role: z.enum(["user", "assistant"]), text: str, at: str })).max(100)),
   usedFallback: z.boolean(), generationRun: z.string().max(100)
 });

@@ -15,7 +15,8 @@ import {
   Sparkles,
   ChevronLeft,
   ChevronRight,
-  ImageOff
+  ImageOff,
+  Music2
 } from "lucide-react";
 import type { ContentAsset } from "@/lib/types";
 import { useTranslation } from "@/lib/i18n";
@@ -56,7 +57,7 @@ export default function SocialPreview({
         </span>
         {(asset.imageMediaIds?.length ?? 0) > 1 && <span className="preview-char-count">{asset.imageMediaIds?.length} {t("images")}</span>}
         <span className="preview-char-count">
-          {platform === "instagram" ? `${asset.content.length} / 2200` : `${asset.content.length} ${t("characters")}`}
+          {platform === "instagram" || platform === "tiktok" ? `${asset.content.length} / 2200` : `${asset.content.length} ${t("characters")}`}
         </span>
       </div>
 
@@ -244,6 +245,30 @@ export default function SocialPreview({
             <div className="ig-caption-block">
               <span className="ig-bold-handle">{authorHandle}</span>{" "}
               <span className="ig-caption-text" style={{ whiteSpace: "pre-wrap" }}>{asset.content}</span>
+            </div>
+          </div>
+        )}
+
+        {platform === "tiktok" && (
+          <div className="preview-card-tiktok">
+            <div className="mock-author-row">
+              <div className="mock-avatar tiktok-avatar">♪</div>
+              <div className="mock-author-meta">
+                <span className="mock-author-name">{authorHandle}</span>
+                <span className="mock-time-row">{t("Just now")}</span>
+              </div>
+              <MoreHorizontal size={16} className="mock-more" />
+            </div>
+
+            <div className="mock-image-container tiktok-media">
+              {videoPreview || <div className="mock-image-fallback"><Music2 size={22} /> <span>{t("TikTok video preview")}</span></div>}
+            </div>
+            <div className="tiktok-caption">{asset.content}</div>
+            <div className="mock-actions-bar tiktok-actions">
+              <div className="mock-action-item"><Heart size={16} /><span>48</span></div>
+              <div className="mock-action-item"><MessageCircle size={16} /><span>12</span></div>
+              <div className="mock-action-item"><Bookmark size={16} /></div>
+              <div className="mock-action-item"><Share2 size={16} /></div>
             </div>
           </div>
         )}

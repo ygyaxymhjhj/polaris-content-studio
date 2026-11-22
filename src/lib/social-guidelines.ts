@@ -284,4 +284,30 @@ export const PLATFORM_GUIDELINES: Partial<Record<Platform, Record<Language, stri
       "- ห้ามเพิ่มข้อมูลเองหรือเปลี่ยนแคปชันเป็นโฆษณาเมื่อบทความไม่ได้มีเจตนานั้น"
     ].join("\n")
   },
+  tiktok: {
+    vi: [
+      "- Viết caption ngắn, rõ và phù hợp với một video TikTok, không viết storyboard hay hướng dẫn quay trong content.",
+      "- Mở đầu bằng thông tin cụ thể nhất, giữ một góc chính và chia đoạn ngắn khi cần.",
+      "- Chỉ dùng dữ kiện đã có trong bài nguồn, giữ giọng điệu thông tin và trung lập.",
+      "- Hashtag phải liên quan trực tiếp, CTA chỉ dùng khi phù hợp. Video MP4 được đính kèm riêng trước khi đăng."
+    ].join("\n"),
+    zh: [
+      "- 文案要短、清楚，适合 TikTok 视频，不要把分镜或拍摄说明写进 content。",
+      "- 用最具体的信息开头，只围绕一个主要角度，必要时使用短段落。",
+      "- 只使用原文已有的事实，保持信息型和中立表达。",
+      "- 话题标签必须与内容直接相关，CTA 仅在合适时使用。发布前需要单独添加 MP4 视频。"
+    ].join("\n"),
+    en: [
+      "- Write a concise TikTok caption for one short factual video. Do not put a storyboard, shot list or filming instructions in content.",
+      "- Open with the most concrete detail, keep one main angle and use short paragraphs where useful.",
+      "- Use only facts present in the source and keep the tone informational and neutral.",
+      "- Use directly relevant hashtags and add a CTA only when it fits. Attach the MP4 video separately before publishing."
+    ].join("\n"),
+    th: [
+      "- เขียนแคปชัน TikTok ให้สั้น ชัดเจน และเหมาะกับวิดีโอข้อเท็จจริงหนึ่งรายการ ห้ามใส่สตอรีบอร์ดหรือคำแนะนำการถ่ายทำใน content",
+      "- เปิดด้วยรายละเอียดที่ชัดที่สุด โฟกัสเพียงประเด็นหลักเดียว และแบ่งย่อหน้าสั้นเมื่อจำเป็น",
+      "- ใช้เฉพาะข้อมูลจากต้นฉบับและรักษาน้ำเสียงที่เป็นข้อมูลและเป็นกลาง",
+      "- ใช้แฮชแท็กที่เกี่ยวข้องโดยตรงและใส่ CTA เมื่อเหมาะสม ต้องแนบวิดีโอ MP4 แยกต่างหากก่อนเผยแพร่"
+    ].join("\n")
+  },
 };

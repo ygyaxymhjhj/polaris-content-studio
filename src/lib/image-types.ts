@@ -26,5 +26,9 @@ export function imageSelectionError(platform: string, count: number, hasVideo: b
   if (count > MAX_POST_IMAGES) return "Attach up to 10 images.";
   if (["x", "twitter"].includes(platform.toLowerCase()) && count > 4) return "X supports up to 4 images.";
   if (platform.toLowerCase() === "youtube" && count) return "YouTube requires an MP4 video.";
+  if (platform.toLowerCase() === "tiktok") {
+    if (count) return "TikTok requires an MP4 video and does not support images.";
+    if (!hasVideo) return "TikTok requires an MP4 video.";
+  }
   return "";
 }

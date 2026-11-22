@@ -3,7 +3,8 @@ export type Platform =
   | "threads"
   | "linkedin"
   | "x"
-  | "instagram";
+  | "instagram"
+  | "tiktok";
 
 export type SocialPlatform = Platform | "youtube";
 
@@ -170,7 +171,8 @@ export const PLATFORM_META: Record<Platform, { label: string; short: string; acc
   threads: { label: "Threads", short: "@", accent: "#9e9aa6", icon: "@" },
   linkedin: { label: "LinkedIn", short: "in", accent: "#5d9df5", icon: "in" },
   x: { label: "X / Twitter", short: "X", accent: "#a7a7b2", icon: "𝕏" },
-  instagram: { label: "Instagram", short: "IG", accent: "#ee7d9f", icon: "◎" }
+  instagram: { label: "Instagram", short: "IG", accent: "#ee7d9f", icon: "◎" },
+  tiktok: { label: "TikTok", short: "TT", accent: "#25f4ee", icon: "♪" }
 };
 
 export const DEFAULT_PLATFORMS: Platform[] = [
@@ -178,7 +180,8 @@ export const DEFAULT_PLATFORMS: Platform[] = [
   "threads",
   "linkedin",
   "x",
-  "instagram"
+  "instagram",
+  "tiktok"
 ];
 
 export const SOCIAL_PLATFORMS: SocialPlatform[] = [...DEFAULT_PLATFORMS, "youtube"];

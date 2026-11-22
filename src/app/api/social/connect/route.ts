@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 const stateCookie = "polaris-postiz-connect";
 const returnViewSchema = z.enum(["workspace", "facts", "assets", "export", "accounts", "settings"]);
 const connectSchema = z.object({
-  provider: z.enum(["facebook", "threads", "linkedin", "x", "instagram", "youtube"]),
+  provider: z.enum(["facebook", "threads", "linkedin", "x", "instagram", "tiktok", "youtube"]),
   returnView: returnViewSchema.optional()
 }).strict();
 const hashState = (userId: string, state: string) => createHash("sha256").update(`${userId}:${state}`).digest("hex");

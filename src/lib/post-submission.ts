@@ -4,7 +4,7 @@ import { database } from "@/lib/project-db";
 import { POST_TARGET_REVIEW_JOINS, POST_TARGET_STATUS_SQL, readPostImageMediaIds } from "@/lib/posts";
 import { getImageUploads } from "@/lib/image-uploads";
 import { imageSelectionError } from "./image-types";
-import { youtubePostError, parsePostTimestamp, publishScheduleError, type ManualPostDetail, type PostPublishMode, type PostTargetStatus } from "@/lib/post-types";
+import { tiktokPostError, youtubePostError, parsePostTimestamp, publishScheduleError, type ManualPostDetail, type PostPublishMode, type PostTargetStatus } from "@/lib/post-types";
 import { getVideoUpload } from "@/lib/video-uploads";
 
 const utc = (date: Date) => date.toISOString().slice(0, 23).replace("T", " ");
@@ -97,7 +97,9 @@ export async function claimPostTarget(options: {
     const scheduledAt = parsePostTimestamp(post.scheduled_at)?.toISOString() ?? null;
     const validationError = (platform === "youtube"
       ? youtubePostError(title, content, Boolean(post.video_media_id))
-      : !content.trim() ? "Add post text before submitting to Postiz." : "") || publishScheduleError(publishMode, scheduledAt);
+      : platform === "tiktok"
+        ? tiktokPostError(title, content, Boolean(post.video_media_id))
+        : !content.trim() ? "Add post text before submitting to Postiz." : "") || publishScheduleError(publishMode, scheduledAt);
     if (validationError) {
       await connection.rollback();
       return { kind: "validation", message: validationError };

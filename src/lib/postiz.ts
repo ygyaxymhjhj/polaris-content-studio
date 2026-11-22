@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import sharp from "sharp";
 import type { SocialAccount } from "./types";
-import { publishScheduleError, youtubePostError, type PostPublishMode } from "./post-types";
+import { publishScheduleError, tiktokPostError, youtubePostError, type PostPublishMode } from "./post-types";
 import { imageSelectionError } from "./image-types";
 import { DEFAULT_PLATFORMS, type SocialPlatform } from "./types";
 
@@ -552,7 +552,21 @@ function draftPayload(req: PostizPublishRequest, images: Array<{ id: string; pat
   const normalizedPlatform = (req.platform || "x").toLowerCase();
   const settings = normalizedPlatform === "youtube"
     ? { __type: "youtube", title: req.title?.trim() || "", type: "public" }
-    : DEFAULT_POSTIZ_SETTINGS[normalizedPlatform] || { __type: normalizedPlatform };
+    : normalizedPlatform === "tiktok"
+      ? {
+          __type: "tiktok",
+          title: req.title?.trim() || "",
+          privacy_level: "SELF_ONLY",
+          duet: false,
+          stitch: false,
+          comment: false,
+          autoAddMusic: "no",
+          brand_content_toggle: false,
+          brand_organic_toggle: false,
+          video_made_with_ai: false,
+          content_posting_method: "DIRECT_POST"
+        }
+      : DEFAULT_POSTIZ_SETTINGS[normalizedPlatform] || { __type: normalizedPlatform };
   const type = req.publishMode || "draft";
 
   return {
@@ -654,6 +668,10 @@ export async function createStrictDraft(req: PostizPublishRequest): Promise<Stri
   }
   if (req.platform?.toLowerCase() === "youtube") {
     const error = youtubePostError(req.title, req.content, Boolean(req.uploadedMedia));
+    if (error) return { success: false, error };
+  }
+  if (req.platform?.toLowerCase() === "tiktok") {
+    const error = tiktokPostError(req.title, req.content, Boolean(req.uploadedMedia));
     if (error) return { success: false, error };
   }
   let images: Array<{ id: string; path: string }> = [];
