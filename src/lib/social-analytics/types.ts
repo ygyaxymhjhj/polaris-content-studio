@@ -1,4 +1,4 @@
-export const SUPPORTED_SOCIAL_ANALYTICS_PLATFORMS = ["facebook"] as const;
+export const SUPPORTED_SOCIAL_ANALYTICS_PLATFORMS = ["facebook", "instagram", "threads"] as const;
 
 export type SocialAnalyticsPlatform = (typeof SUPPORTED_SOCIAL_ANALYTICS_PLATFORMS)[number];
 

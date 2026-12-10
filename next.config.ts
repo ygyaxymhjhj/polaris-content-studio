@@ -7,6 +7,7 @@ const nextConfig = (phase: string): NextConfig => ({
   typescript: {
     tsconfigPath: phase === PHASE_DEVELOPMENT_SERVER ? "tsconfig.json" : "tsconfig.build.json"
   },
+  serverExternalPackages: ["pg"],
   experimental: {
     serverActions: {
       bodySizeLimit: "8mb"

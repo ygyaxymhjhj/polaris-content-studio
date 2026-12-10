@@ -1,5 +1,6 @@
 // Unit and route regression tests for GET /api/external/social-posts (mocked Meta Graph API, no network).
 import assert from "node:assert/strict";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -22,16 +23,39 @@ function compileModule(relPath, deps) {
   return mod.exports;
 }
 
-function loadStack() {
+function loadStack(options = {}) {
   const types = compileModule("../src/lib/social-analytics/types.ts", {});
   const cache = compileModule("../src/lib/social-analytics/cache.ts", {});
+  const metaGraph = compileModule("../src/lib/social-analytics/providers/meta-graph.ts", {
+    "../types": types
+  });
+  const pgDep = options.mockPg || nativeRequire("pg");
+  const postizThreadsDb = compileModule("../src/lib/social-analytics/providers/postiz-threads-db.ts", {
+    pg: pgDep,
+    "../types": types,
+    "./meta-graph": metaGraph
+  });
   const facebook = compileModule("../src/lib/social-analytics/providers/facebook.ts", {
     "../cache": cache,
-    "../types": types
+    "../types": types,
+    "./meta-graph": metaGraph
+  });
+  const instagram = compileModule("../src/lib/social-analytics/providers/instagram.ts", {
+    "../cache": cache,
+    "../types": types,
+    "./meta-graph": metaGraph
+  });
+  const threads = compileModule("../src/lib/social-analytics/providers/threads.ts", {
+    "../cache": cache,
+    "../types": types,
+    "./meta-graph": metaGraph,
+    "./postiz-threads-db": postizThreadsDb
   });
   const analytics = compileModule("../src/lib/social-analytics/index.ts", {
     "./cache": cache,
     "./providers/facebook": facebook,
+    "./providers/instagram": instagram,
+    "./providers/threads": threads,
     "./types": types
   });
   const http = compileModule("../src/lib/social-analytics/http.ts", {
@@ -61,7 +85,14 @@ function withEnv(t, overrides) {
   const keys = [
     "SOCIAL_ANALYTICS_API_TOKEN",
     "META_SYSTEM_USER_TOKEN",
-    "META_GRAPH_API_VERSION"
+    "META_GRAPH_API_VERSION",
+    "THREADS_ACCESS_TOKENS",
+    "THREADS_ACCESS_TOKEN",
+    "THREADS_GRAPH_API_VERSION",
+    "POSTIZ_DATABASE_URL",
+    "POSTIZ_DATABASE_SSL",
+    "POSTIZ_ORGANIZATION_ID",
+    "POSTIZ_ENCRYPTION_KEY"
   ];
   const previous = new Map(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) {
@@ -69,6 +100,7 @@ function withEnv(t, overrides) {
     else process.env[key] = overrides[key];
   }
   t.after(() => {
+    delete globalThis.polarisPostizThreadsPool;
     for (const [key, val] of previous.entries()) {
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
@@ -581,4 +613,944 @@ test("transient network timeout and 503 errors automatically retry once and reco
   assert.equal(postsAttempts, 2);
   assert.equal(batchAttempts, 2);
   assert.deepEqual(body.accounts[0].posts[0].metrics, { views: 555, likes: 7, comments: 1, shares: 0 });
+});
+
+test("GET /api/external/social-accounts?platform=instagram discovers linked IG accounts, prioritizes username, caches, and skips insights without ANALYZE", async (t) => {
+  const { analytics, accountsRoute, route } = loadStack();
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    META_SYSTEM_USER_TOKEN: SYSTEM_TOKEN,
+    META_GRAPH_API_VERSION: "v27.0"
+  });
+
+  let accountsCalls = 0;
+  let batchCalls = 0;
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    assert.equal(new URL(url).searchParams.has("access_token"), false);
+    assert.equal(url.includes(SYSTEM_TOKEN), false);
+
+    if (url.includes("/v27.0/me/accounts")) {
+      accountsCalls++;
+      assert.equal(init.headers.Authorization, `Bearer ${SYSTEM_TOKEN}`);
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "10001",
+            name: "Page Without IG",
+            tasks: ["ANALYZE"]
+          },
+          {
+            id: "10002",
+            name: "Capi Page",
+            tasks: ["CREATE_CONTENT", "ANALYZE"],
+            instagram_business_account: {
+              id: "17841424565064649",
+              username: "capi.official",
+              name: "Capi Official"
+            }
+          },
+          {
+            id: "10003",
+            name: "No Username IG Page",
+            tasks: ["CREATE_CONTENT"],
+            instagram_business_account: {
+              id: "17841400000000002",
+              name: "Display Name Fallback"
+            }
+          },
+          {
+            id: "10004",
+            name: "ID Only IG Page",
+            tasks: ["CREATE_CONTENT"],
+            instagram_business_account: {
+              id: "17841400000000003"
+            }
+          },
+          {
+            // Duplicate IG ID linked to another Page with ANALYZE should deduplicate and upgrade canReadInsights
+            id: "10005",
+            name: "ID Only IG Page Duplicate With Analyze",
+            tasks: ["ANALYZE"],
+            instagram_business_account: {
+              id: "17841400000000003",
+              username: "upgraded_ig"
+            }
+          }
+        ]
+      });
+    }
+    if (url.includes("/v27.0/17841400000000002/media")) {
+      assert.equal(init.headers.Authorization, `Bearer ${SYSTEM_TOKEN}`);
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "17900000000000001",
+            permalink: "https://www.instagram.com/p/C-NoAnalyze/",
+            timestamp: "2026-12-08T10:00:00+0000",
+            like_count: 14,
+            comments_count: 2
+          }
+        ]
+      });
+    }
+    if (init?.method === "POST") {
+      batchCalls++;
+      return jsonHttpResponse([]);
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+  const res1 = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=instagram", { headers })
+  );
+  assert.equal(res1.status, 200);
+  const body1 = await res1.json();
+  assert.equal(body1.platform, "instagram");
+  assert.equal(body1.cached, false);
+  assert.deepEqual(body1.accounts, [
+    { accountId: "17841424565064649", accountName: "capi.official", platform: "instagram", canReadInsights: true },
+    { accountId: "17841400000000002", accountName: "Display Name Fallback", platform: "instagram", canReadInsights: false },
+    { accountId: "17841400000000003", accountName: "upgraded_ig", platform: "instagram", canReadInsights: true }
+  ]);
+
+  const res2 = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=instagram", { headers })
+  );
+  assert.equal(res2.status, 200);
+  const body2 = await res2.json();
+  assert.equal(body2.cached, true);
+  assert.equal(accountsCalls, 1);
+
+  // Account without ANALYZE skips insights batch and returns views/shares as null.
+  const postsRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=instagram&accountId=17841400000000002&since=2026-12-01&until=2026-12-09", {
+      headers
+    })
+  );
+  assert.equal(postsRes.status, 200);
+  const postsBody = await postsRes.json();
+  assert.equal(batchCalls, 0);
+  assert.deepEqual(postsBody.accounts[0].posts, [
+    {
+      postId: "17900000000000001",
+      url: "https://www.instagram.com/p/C-NoAnalyze/",
+      publishedAt: "2026-12-08T10:00:00.000Z",
+      metrics: { views: null, likes: 14, comments: 2, shares: null }
+    }
+  ]);
+});
+
+test("Instagram single-account fetch handles pinned old posts, date filtering, hidden like_count fallback, partial metric 400 fallback, and caching", async (t) => {
+  const { analytics, route } = loadStack();
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    META_SYSTEM_USER_TOKEN: SYSTEM_TOKEN,
+    META_GRAPH_API_VERSION: "v27.0"
+  });
+
+  const mediaCalls = [];
+  const batchCalls = [];
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    assert.equal(new URL(url).searchParams.has("access_token"), false);
+    assert.equal(url.includes(SYSTEM_TOKEN), false);
+
+    if (url.includes("/v27.0/me/accounts")) {
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "10002",
+            name: "Capi Page",
+            tasks: ["ANALYZE"],
+            instagram_business_account: {
+              id: "17841424565064649",
+              username: "capi.official",
+              name: "Capi Official"
+            }
+          }
+        ]
+      });
+    }
+
+    if (url.includes("/v27.0/17841424565064649/media")) {
+      const parsed = new URL(url);
+      const after = parsed.searchParams.get("after");
+      const limit = Number(parsed.searchParams.get("limit"));
+      mediaCalls.push({ after, limit });
+      assert.equal(init.headers.Authorization, `Bearer ${SYSTEM_TOKEN}`);
+
+      if (!after) {
+        // Page 1: 2 pinned old posts + 1 newer-than-until + 2 in-window (one older pinned in-window, one recent)
+        return jsonHttpResponse({
+          data: [
+            {
+              id: "17900000000000010",
+              permalink: "https://www.instagram.com/p/PinnedOld1/",
+              timestamp: "2024-01-15T10:00:00+0000",
+              like_count: 500,
+              comments_count: 20
+            },
+            {
+              id: "17900000000000011",
+              permalink: "https://www.instagram.com/p/PinnedOld2/",
+              timestamp: "2024-06-01T10:00:00+0000",
+              like_count: 300,
+              comments_count: 10
+            },
+            {
+              id: "17900000000000012",
+              permalink: "https://www.instagram.com/p/TooNew/",
+              timestamp: "2026-12-10T10:00:00+0000",
+              like_count: 1,
+              comments_count: 0
+            },
+            {
+              // Pinned within window (Dec 2) appears before Dec 8 post -> should be sorted newest-first
+              id: "17900000000000013",
+              permalink: "https://www.instagram.com/p/InWindowPinned/",
+              timestamp: "2026-12-02T09:00:00+0000",
+              // like_count omitted (hidden likes) -> should fallback to insights `likes`
+              comments_count: 7
+            },
+            {
+              id: "17900000000000014",
+              permalink: "https://www.instagram.com/reel/InWindowReel/",
+              timestamp: "2026-12-08T12:00:00+0000",
+              like_count: 88,
+              comments_count: 12
+            }
+          ],
+          paging: {
+            cursors: { after: "IG_CURSOR_PAGE_2" },
+            next: "https://graph.facebook.com/v27.0/17841424565064649/media?after=IG_CURSOR_PAGE_2"
+          }
+        });
+      }
+
+      if (after === "IG_CURSOR_PAGE_2") {
+        // Remaining needed was 3; returns 1 in-window post + 4 older-than-since posts -> stops early, hasMore: false
+        assert.equal(limit, 3);
+        return jsonHttpResponse({
+          data: [
+            {
+              id: "17900000000000015",
+              permalink: "https://www.instagram.com/p/InWindowPartial400/",
+              timestamp: "2026-12-05T15:30:00+0000",
+              like_count: 42,
+              comments_count: 5
+            },
+            { id: "17900000000000016", permalink: "https://www.instagram.com/p/Old1/", timestamp: "2026-11-28T00:00:00+0000", like_count: 1, comments_count: 0 },
+            { id: "17900000000000017", permalink: "https://www.instagram.com/p/Old2/", timestamp: "2026-11-27T00:00:00+0000", like_count: 1, comments_count: 0 },
+            { id: "17900000000000018", permalink: "https://www.instagram.com/p/Old3/", timestamp: "2026-11-26T00:00:00+0000", like_count: 1, comments_count: 0 },
+            { id: "17900000000000019", permalink: "https://www.instagram.com/p/Old4/", timestamp: "2026-11-25T00:00:00+0000", like_count: 1, comments_count: 0 }
+          ],
+          paging: {
+            cursors: { after: "IG_CURSOR_PAGE_3" },
+            next: "https://graph.facebook.com/v27.0/17841424565064649/media?after=IG_CURSOR_PAGE_3"
+          }
+        });
+      }
+    }
+
+    if (url === "https://graph.facebook.com/v27.0/" && init?.method === "POST") {
+      assert.equal(init.headers.Authorization, `Bearer ${SYSTEM_TOKEN}`);
+      const batch = JSON.parse(new URLSearchParams(init.body).get("batch"));
+      batchCalls.push(batch.map((item) => item.relative_url));
+
+      if (batchCalls.length === 1) {
+        // Order after newest-first sort: 014 (Dec 8), 015 (Dec 5), 013 (Dec 2, missing like_count)
+        assert.deepEqual(
+          batch.map((item) => item.relative_url),
+          [
+            "17900000000000014/insights?metric=views,shares",
+            "17900000000000015/insights?metric=views,shares",
+            "17900000000000013/insights?metric=views,shares,likes"
+          ]
+        );
+        return jsonHttpResponse([
+          {
+            code: 200,
+            body: JSON.stringify({
+              data: [
+                { name: "views", values: [{ value: 9420 }] },
+                { name: "shares", values: [{ value: 31 }] }
+              ]
+            })
+          },
+          {
+            // Simulate combined metric 400 (e.g., shares unsupported on a legacy post)
+            code: 400,
+            body: JSON.stringify({ error: { code: 100, message: "shares not supported" } })
+          },
+          {
+            code: 200,
+            body: JSON.stringify({
+              data: [
+                { name: "views", values: [{ value: 1200 }] },
+                { name: "shares", values: [{ value: 4 }] },
+                { name: "likes", values: [{ value: 65 }] }
+              ]
+            })
+          }
+        ]);
+      }
+
+      if (batchCalls.length === 2) {
+        // Individual fallback batch for post 015
+        assert.deepEqual(
+          batch.map((item) => item.relative_url),
+          [
+            "17900000000000015/insights?metric=views",
+            "17900000000000015/insights?metric=shares"
+          ]
+        );
+        return jsonHttpResponse([
+          {
+            code: 200,
+            body: JSON.stringify({ data: [{ name: "views", values: [{ value: 780 }] }] })
+          },
+          {
+            code: 400,
+            body: JSON.stringify({ error: { code: 100, message: "shares not supported" } })
+          }
+        ]);
+      }
+    }
+
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const reqUrl = "https://polaris.test/api/external/social-posts?platform=instagram&accountId=17841424565064649&since=2026-12-01&until=2026-12-09&limit=5";
+  const res1 = await route.GET(new Request(reqUrl, { headers: { Authorization: `Bearer ${VALID_API_TOKEN}` } }));
+  assert.equal(res1.status, 200);
+  const body1 = await res1.json();
+
+  assert.equal(body1.platform, "instagram");
+  assert.equal(body1.cached, false);
+  assert.equal(mediaCalls.length, 2);
+  assert.equal(batchCalls.length, 2);
+  assert.deepEqual(body1.accounts[0].pagination, { nextCursor: null, hasMore: false });
+  assert.deepEqual(body1.accounts[0].posts, [
+    {
+      postId: "17900000000000014",
+      url: "https://www.instagram.com/reel/InWindowReel/",
+      publishedAt: "2026-12-08T12:00:00.000Z",
+      metrics: { views: 9420, likes: 88, comments: 12, shares: 31 }
+    },
+    {
+      postId: "17900000000000015",
+      url: "https://www.instagram.com/p/InWindowPartial400/",
+      publishedAt: "2026-12-05T15:30:00.000Z",
+      metrics: { views: 780, likes: 42, comments: 5, shares: null }
+    },
+    {
+      postId: "17900000000000013",
+      url: "https://www.instagram.com/p/InWindowPinned/",
+      publishedAt: "2026-12-02T09:00:00.000Z",
+      metrics: { views: 1200, likes: 65, comments: 7, shares: 4 }
+    }
+  ]);
+
+  // Second call hits 5-minute cache.
+  const res2 = await route.GET(new Request(reqUrl, { headers: { Authorization: `Bearer ${VALID_API_TOKEN}` } }));
+  assert.equal(res2.status, 200);
+  const body2 = await res2.json();
+  assert.equal(body2.cached, true);
+  assert.equal(mediaCalls.length, 2);
+});
+
+test("Instagram multi-account fetch isolates per-account errors and returns 404 for unknown accountId", async (t) => {
+  const { analytics, route } = loadStack();
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    META_SYSTEM_USER_TOKEN: SYSTEM_TOKEN
+  });
+
+  let accountsLoads = 0;
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/me/accounts")) {
+      accountsLoads++;
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "10001",
+            tasks: ["ANALYZE"],
+            instagram_business_account: { id: "17841400000000011", username: "healthy_ig" }
+          },
+          {
+            id: "10002",
+            tasks: ["ANALYZE"],
+            instagram_business_account: { id: "17841400000000012", username: "restricted_ig" }
+          }
+        ]
+      });
+    }
+    if (url.includes("/17841400000000011/media")) {
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "17900000000000101",
+            permalink: "https://www.instagram.com/p/Healthy1/",
+            timestamp: "2026-12-08T01:00:00+0000",
+            like_count: 15,
+            comments_count: 3
+          }
+        ],
+        paging: {
+          cursors: { after: "IG_NEXT_CURSOR" },
+          next: "https://graph.facebook.com/v25.0/17841400000000011/media?after=IG_NEXT_CURSOR"
+        }
+      });
+    }
+    if (url.includes("/17841400000000012/media")) {
+      return jsonHttpResponse(
+        { error: { code: 10, message: `Missing instagram_basic for ${SYSTEM_TOKEN}` } },
+        403
+      );
+    }
+    if (url === "https://graph.facebook.com/v25.0/" && init?.method === "POST") {
+      return jsonHttpResponse([
+        {
+          code: 200,
+          body: JSON.stringify({
+            data: [
+              { name: "views", values: [{ value: 333 }] },
+              { name: "shares", values: [{ value: 9 }] }
+            ]
+          })
+        }
+      ]);
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+  const res = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=instagram&since=2026-12-01&until=2026-12-09&limit=1", {
+      headers
+    })
+  );
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.equal(text.includes(SYSTEM_TOKEN), false);
+
+  const body = JSON.parse(text);
+  assert.equal(body.accounts.length, 2);
+  assert.equal(body.accounts[0].accountId, "17841400000000011");
+  assert.equal(body.accounts[0].accountName, "healthy_ig");
+  assert.deepEqual(body.accounts[0].pagination, { nextCursor: "IG_NEXT_CURSOR", hasMore: true });
+  assert.deepEqual(body.accounts[0].posts[0].metrics, { views: 333, likes: 15, comments: 3, shares: 9 });
+  assert.equal(body.accounts[0].error, undefined);
+
+  assert.equal(body.accounts[1].accountId, "17841400000000012");
+  assert.deepEqual(body.accounts[1].posts, []);
+  assert.match(body.accounts[1].error, /permissions/i);
+
+  // Unknown IG accountId reloads directory once and returns 404.
+  const notFoundRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=instagram&accountId=17841499999999999&since=2026-12-01&until=2026-12-09", {
+      headers
+    })
+  );
+  assert.equal(notFoundRes.status, 404);
+  assert.equal(accountsLoads, 2);
+});
+
+test("GET /api/external/social-accounts?platform=threads handles unconfigured state, multi-token discovery, dedup, partial token failure, and caching", async (t) => {
+  const { analytics, accountsRoute } = loadStack();
+  analytics.clearSocialAnalyticsCaches();
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+
+  withEnv(t, { SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN });
+  const unconfigured = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=threads", { headers })
+  );
+  assert.equal(unconfigured.status, 503);
+
+  process.env.THREADS_ACCESS_TOKENS = "TH_TOKEN_1, TH_TOKEN_EXPIRED\nTH_TOKEN_2,TH_TOKEN_1";
+  let meCalls = 0;
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    assert.equal(new URL(url).origin, "https://graph.threads.net");
+    assert.equal(new URL(url).searchParams.has("access_token"), false);
+    assert.equal(url.includes("TH_TOKEN_"), false);
+
+    if (url.includes("/v1.0/me")) {
+      meCalls++;
+      const auth = init.headers.Authorization;
+      if (auth === "Bearer TH_TOKEN_1") {
+        return jsonHttpResponse({ id: "70001", username: "polaris_threads", name: "Polaris Threads" });
+      }
+      if (auth === "Bearer TH_TOKEN_2") {
+        return jsonHttpResponse({ id: "70002", name: "No Username Threads" });
+      }
+      if (auth === "Bearer TH_TOKEN_EXPIRED") {
+        return jsonHttpResponse({ error: { code: 190, message: "Expired token TH_TOKEN_EXPIRED" } }, 401);
+      }
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const res1 = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=threads", { headers })
+  );
+  assert.equal(res1.status, 200);
+  const raw1 = await res1.text();
+  assert.equal(raw1.includes("TH_TOKEN_"), false);
+  const body1 = JSON.parse(raw1);
+  assert.equal(body1.platform, "threads");
+  assert.equal(body1.cached, false);
+  assert.equal(meCalls, 3); // duplicate TH_TOKEN_1 deduplicated
+  assert.deepEqual(body1.accounts, [
+    { accountId: "70001", accountName: "polaris_threads", platform: "threads", canReadInsights: true },
+    { accountId: "70002", accountName: "No Username Threads", platform: "threads", canReadInsights: true }
+  ]);
+
+  // Second call hits 30-min cache.
+  const res2 = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=threads", { headers })
+  );
+  assert.equal(res2.status, 200);
+  const body2 = await res2.json();
+  assert.equal(body2.cached, true);
+  assert.equal(meCalls, 3);
+});
+
+test("Threads single-account fetch skips REPOST_FACADE, maps reposts+quotes to shares, handles views 400 fallback, clamps since, and paginates", async (t) => {
+  const { analytics, route } = loadStack();
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    THREADS_ACCESS_TOKENS: "TH_TOKEN_MAIN"
+  });
+
+  const requestedSinceValues = [];
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    assert.equal(new URL(url).origin, "https://graph.threads.net");
+    assert.equal(init.headers.Authorization, "Bearer TH_TOKEN_MAIN");
+    assert.equal(new URL(url).searchParams.has("access_token"), false);
+
+    if (url.includes("/v1.0/me")) {
+      return jsonHttpResponse({ id: "80001", username: "brand_threads", name: "Brand Threads" });
+    }
+
+    if (url.includes("/v1.0/80001/threads")) {
+      const parsed = new URL(url);
+      requestedSinceValues.push(Number(parsed.searchParams.get("since")));
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "18000000001",
+            permalink: "https://www.threads.net/@brand_threads/post/ABC1",
+            timestamp: "2026-12-09T08:00:00+0000",
+            media_type: "TEXT_POST"
+          },
+          {
+            id: "18000000002",
+            permalink: "https://www.threads.net/@other/post/REPOST",
+            timestamp: "2026-12-08T08:00:00+0000",
+            media_type: "REPOST_FACADE"
+          },
+          {
+            id: "18000000003",
+            permalink: "https://www.threads.net/@brand_threads/post/ABC3",
+            timestamp: "2026-12-07T08:00:00+0000",
+            media_type: "IMAGE"
+          }
+        ],
+        paging: {
+          cursors: { after: "TH_CURSOR_NEXT" },
+          next: "https://graph.threads.net/v1.0/80001/threads?after=TH_CURSOR_NEXT"
+        }
+      });
+    }
+
+    if (url.includes("/v1.0/18000000001/insights")) {
+      return jsonHttpResponse({
+        data: [
+          { name: "views", period: "lifetime", values: [{ value: 1420 }] },
+          { name: "likes", period: "lifetime", values: [{ value: 85 }] },
+          { name: "replies", period: "lifetime", values: [{ value: 11 }] },
+          { name: "reposts", period: "lifetime", values: [{ value: 9 }] },
+          { name: "quotes", period: "lifetime", values: [{ value: 4 }] }
+        ]
+      });
+    }
+
+    if (url.includes("/v1.0/18000000003/insights")) {
+      const metric = new URL(url).searchParams.get("metric");
+      if (metric === "views,likes,replies,reposts,quotes") {
+        // Simulate `views` erroring -> fallback retries without `views`
+        return jsonHttpResponse({ error: { code: 100, message: "views unavailable" } }, 400);
+      }
+      assert.equal(metric, "likes,replies,reposts,quotes");
+      return jsonHttpResponse({
+        data: [
+          { name: "likes", period: "lifetime", values: [{ value: 20 }] },
+          { name: "replies", period: "lifetime", values: [{ value: 3 }] },
+          { name: "reposts", period: "lifetime", values: [{ value: 2 }] },
+          { name: "quotes", period: "lifetime", values: [{ value: 0 }] }
+        ]
+      });
+    }
+
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+  // since earlier than Threads API baseline (2024-04-13) should be clamped to 1712991600
+  const res = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=threads&accountId=80001&since=2024-01-01&until=2024-12-01&limit=10", {
+      headers
+    })
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(requestedSinceValues[0], 1712991600);
+  assert.equal(body.platform, "threads");
+  assert.equal(body.accounts.length, 1);
+  assert.deepEqual(body.accounts[0].pagination, { nextCursor: "TH_CURSOR_NEXT", hasMore: true });
+  assert.deepEqual(body.accounts[0].posts, [
+    {
+      postId: "18000000001",
+      url: "https://www.threads.net/@brand_threads/post/ABC1",
+      publishedAt: "2026-12-09T08:00:00.000Z",
+      metrics: { views: 1420, likes: 85, comments: 11, shares: 13 }
+    },
+    {
+      postId: "18000000003",
+      url: "https://www.threads.net/@brand_threads/post/ABC3",
+      publishedAt: "2026-12-07T08:00:00.000Z",
+      metrics: { views: null, likes: 20, comments: 3, shares: 2 }
+    }
+  ]);
+});
+
+test("Threads multi-account fetch isolates per-account errors, short-circuits pre-launch date ranges, and returns 404 for unknown accountId", async (t) => {
+  const { analytics, route } = loadStack();
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    THREADS_ACCESS_TOKENS: "TH_OK_TOKEN,TH_BAD_PERM_TOKEN"
+  });
+
+  let threadsListCalls = 0;
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/v1.0/me")) {
+      if (init.headers.Authorization === "Bearer TH_OK_TOKEN") {
+        return jsonHttpResponse({ id: "90001", username: "ok_threads" });
+      }
+      return jsonHttpResponse({ id: "90002", username: "denied_threads" });
+    }
+    if (url.includes("/v1.0/90001/threads")) {
+      threadsListCalls++;
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "19000000001",
+            permalink: "https://www.threads.net/@ok_threads/post/OK1",
+            timestamp: "2026-12-08T00:00:00+0000",
+            media_type: "TEXT_POST"
+          }
+        ]
+      });
+    }
+    if (url.includes("/v1.0/19000000001/insights")) {
+      return jsonHttpResponse({
+        data: [
+          { name: "views", values: [{ value: 500 }] },
+          { name: "likes", values: [{ value: 12 }] },
+          { name: "replies", values: [{ value: 1 }] },
+          { name: "reposts", values: [{ value: 3 }] },
+          { name: "quotes", values: [{ value: 1 }] }
+        ]
+      });
+    }
+    if (url.includes("/v1.0/90002/threads")) {
+      threadsListCalls++;
+      return jsonHttpResponse(
+        { error: { code: 10, message: "Missing threads_basic for TH_BAD_PERM_TOKEN" } },
+        403
+      );
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+  const res = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=threads&since=2026-12-01&until=2026-12-09", {
+      headers
+    })
+  );
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.equal(text.includes("TH_OK_TOKEN"), false);
+  assert.equal(text.includes("TH_BAD_PERM_TOKEN"), false);
+
+  const body = JSON.parse(text);
+  assert.equal(body.accounts.length, 2);
+  assert.equal(body.accounts[0].accountId, "90001");
+  assert.deepEqual(body.accounts[0].posts[0].metrics, { views: 500, likes: 12, comments: 1, shares: 4 });
+  assert.equal(body.accounts[1].accountId, "90002");
+  assert.deepEqual(body.accounts[1].posts, []);
+  assert.match(body.accounts[1].error, /permissions/i);
+
+  // Date range completely before Threads API launch (2024-04-13) returns empty without hitting /threads.
+  const callsBeforePreLaunch = threadsListCalls;
+  const preLaunchRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=threads&accountId=90001&since=2024-01-01&until=2024-04-01", {
+      headers
+    })
+  );
+  assert.equal(preLaunchRes.status, 200);
+  const preLaunchBody = await preLaunchRes.json();
+  assert.deepEqual(preLaunchBody.accounts[0].posts, []);
+  assert.equal(threadsListCalls, callsBeforePreLaunch);
+
+  // Unknown accountId returns 404.
+  const notFound = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=threads&accountId=99999&since=2026-12-01&until=2026-12-09", {
+      headers
+    })
+  );
+  assert.equal(notFound.status, 404);
+});
+
+function encryptPostizTestToken(plaintext, keyBuffer) {
+  const keyId = createHash("sha256").update(keyBuffer).digest("hex").slice(0, 8);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", keyBuffer, iv);
+  const encrypted = Buffer.concat([iv, cipher.update(plaintext, "utf8"), cipher.final(), cipher.getAuthTag()]);
+  return `enc:v1:${keyId}:${encrypted.toString("base64")}`;
+}
+
+test("Threads Postiz read-only Postgres integration loads plain and enc:v1 tokens, enforces read-only pool, merges env tokens, and skips /me calls", async (t) => {
+  const encKey = randomBytes(32);
+  const encryptedToken = encryptPostizTestToken("TH_DECRYPTED_SECRET_2", encKey);
+  const poolConfigs = [];
+  const queries = [];
+
+  class MockPool {
+    constructor(config) {
+      poolConfigs.push(config);
+    }
+    async query(sql, params) {
+      queries.push({ sql, params });
+      return {
+        rows: [
+          {
+            internal_id: "25800000001",
+            profile: "wikifxvietnam",
+            name: "WikiFX Vietnam",
+            custom_name: null,
+            token: "TH_POSTIZ_PLAIN_1"
+          },
+          {
+            internal_id: "25800000002",
+            profile: null,
+            name: "WikiFX Encrypted",
+            custom_name: null,
+            token: encryptedToken
+          },
+          {
+            // Duplicate internal_id should be ignored (first/freshest row wins)
+            internal_id: "25800000001",
+            profile: "stale_duplicate",
+            name: "Stale",
+            custom_name: null,
+            token: "TH_STALE_TOKEN"
+          }
+        ]
+      };
+    }
+    async end() {}
+  }
+
+  const { analytics, accountsRoute, route } = loadStack({ mockPg: { Pool: MockPool } });
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    POSTIZ_DATABASE_URL: "postgresql://readonly_user:db_secret@127.0.0.1:5432/postiz",
+    POSTIZ_DATABASE_SSL: "no-verify",
+    POSTIZ_ORGANIZATION_ID: "org_polaris_1",
+    POSTIZ_ENCRYPTION_KEY: encKey.toString("base64"),
+    THREADS_ACCESS_TOKENS: "TH_EXTRA_ENV_TOKEN"
+  });
+
+  let meCalls = 0;
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/v1.0/me")) {
+      meCalls++;
+      assert.equal(init.headers.Authorization, "Bearer TH_EXTRA_ENV_TOKEN");
+      return jsonHttpResponse({ id: "25800000003", username: "extra_env_threads" });
+    }
+    if (url.includes("/v1.0/25800000002/threads")) {
+      assert.equal(init.headers.Authorization, "Bearer TH_DECRYPTED_SECRET_2");
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "18999000001",
+            permalink: "https://www.threads.net/@wikifx/post/ENC1",
+            timestamp: "2026-12-09T10:00:00+0000",
+            media_type: "TEXT_POST"
+          }
+        ]
+      });
+    }
+    if (url.includes("/v1.0/18999000001/insights")) {
+      assert.equal(init.headers.Authorization, "Bearer TH_DECRYPTED_SECRET_2");
+      return jsonHttpResponse({
+        data: [
+          { name: "views", values: [{ value: 888 }] },
+          { name: "likes", values: [{ value: 44 }] },
+          { name: "replies", values: [{ value: 6 }] },
+          { name: "reposts", values: [{ value: 5 }] },
+          { name: "quotes", values: [{ value: 2 }] }
+        ]
+      });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+  const accRes = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=threads", { headers })
+  );
+  assert.equal(accRes.status, 200);
+  const rawAcc = await accRes.text();
+  assert.equal(rawAcc.includes("TH_POSTIZ_PLAIN_1"), false);
+  assert.equal(rawAcc.includes("TH_DECRYPTED_SECRET_2"), false);
+  assert.equal(rawAcc.includes("db_secret"), false);
+
+  assert.equal(poolConfigs.length, 1);
+  assert.equal(poolConfigs[0].options, "-c default_transaction_read_only=on");
+  assert.deepEqual(poolConfigs[0].ssl, { rejectUnauthorized: false });
+  assert.deepEqual(queries[0].params, ["org_polaris_1"]);
+  assert.equal(meCalls, 1); // Only the 1 env token calls /me; Postiz DB accounts skip /me!
+
+  const accBody = JSON.parse(rawAcc);
+  assert.deepEqual(accBody.accounts, [
+    { accountId: "25800000001", accountName: "wikifxvietnam", platform: "threads", canReadInsights: true },
+    { accountId: "25800000002", accountName: "WikiFX Encrypted", platform: "threads", canReadInsights: true },
+    { accountId: "25800000003", accountName: "extra_env_threads", platform: "threads", canReadInsights: true }
+  ]);
+
+  const postsRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=threads&accountId=25800000002&since=2026-12-01&until=2026-12-10", {
+      headers
+    })
+  );
+  assert.equal(postsRes.status, 200);
+  const postsBody = await postsRes.json();
+  assert.deepEqual(postsBody.accounts[0].posts[0].metrics, { views: 888, likes: 44, comments: 6, shares: 7 });
+});
+
+test("Threads Postiz DB reloads token seamlessly when Postiz rotates a cached token, and reports 503 if encryption key is missing", async (t) => {
+  let dbReadCount = 0;
+  class RotatingMockPool {
+    async query() {
+      dbReadCount++;
+      return {
+        rows: [
+          {
+            internal_id: "25900000001",
+            profile: "rotated_threads",
+            name: "Rotated Threads",
+            custom_name: null,
+            token: dbReadCount === 1 ? "TH_OLD_ROTATED_TOKEN" : "TH_NEW_FRESH_TOKEN"
+          }
+        ]
+      };
+    }
+    async end() {}
+  }
+
+  const { analytics, route } = loadStack({ mockPg: { Pool: RotatingMockPool } });
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    POSTIZ_DATABASE_URL: "postgresql://readonly_user:pw@127.0.0.1:5432/postiz"
+  });
+
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("/v1.0/25900000001/threads")) {
+      if (init.headers.Authorization === "Bearer TH_OLD_ROTATED_TOKEN") {
+        return jsonHttpResponse({ error: { code: 190, message: "Token expired" } }, 401);
+      }
+      assert.equal(init.headers.Authorization, "Bearer TH_NEW_FRESH_TOKEN");
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "18999000099",
+            permalink: "https://www.threads.net/@rotated_threads/post/FRESH",
+            timestamp: "2026-12-09T10:00:00+0000",
+            media_type: "TEXT_POST"
+          }
+        ]
+      });
+    }
+    if (url.includes("/v1.0/18999000099/insights")) {
+      return jsonHttpResponse({
+        data: [
+          { name: "views", values: [{ value: 123 }] },
+          { name: "likes", values: [{ value: 4 }] },
+          { name: "replies", values: [{ value: 1 }] },
+          { name: "reposts", values: [{ value: 2 }] },
+          { name: "quotes", values: [{ value: 0 }] }
+        ]
+      });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+  const res = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=threads&accountId=25900000001&since=2026-12-01&until=2026-12-10", {
+      headers
+    })
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(dbReadCount, 2); // Initial load + 1 seamless reload on code 190
+  assert.deepEqual(body.accounts[0].posts[0].metrics, { views: 123, likes: 4, comments: 1, shares: 2 });
+
+  // Encrypted token without POSTIZ_ENCRYPTION_KEY returns clean 503.
+  const missingKeyStack = loadStack({
+    mockPg: {
+      Pool: class {
+        async query() {
+          return {
+            rows: [
+              {
+                internal_id: "25900000002",
+                profile: "enc_no_key",
+                name: "Enc",
+                custom_name: null,
+                token: encryptPostizTestToken("SECRET", randomBytes(32))
+              }
+            ]
+          };
+        }
+        async end() {}
+      }
+    }
+  });
+  missingKeyStack.analytics.clearSocialAnalyticsCaches();
+  delete globalThis.polarisPostizThreadsPool;
+  const errRes = await missingKeyStack.accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=threads", { headers })
+  );
+  assert.equal(errRes.status, 503);
+  const errBody = await errRes.json();
+  assert.equal(errBody.code, "POSTIZ_ENCRYPTION_KEY_REQUIRED");
 });

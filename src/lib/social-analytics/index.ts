@@ -1,5 +1,7 @@
 import { TtlCache } from "./cache";
 import { facebookAnalyticsProvider } from "./providers/facebook";
+import { instagramAnalyticsProvider } from "./providers/instagram";
+import { threadsAnalyticsProvider } from "./providers/threads";
 import {
   SocialAnalyticsError,
   type SocialAccountPostsResult,
@@ -15,7 +17,9 @@ const RESPONSE_CACHE_TTL_MS = 5 * 60 * 1000;
 const RESPONSE_CACHE_MAX_ENTRIES = 200;
 
 const providers = new Map<SocialAnalyticsPlatform, SocialAnalyticsProvider>([
-  [facebookAnalyticsProvider.platform, facebookAnalyticsProvider]
+  [facebookAnalyticsProvider.platform, facebookAnalyticsProvider],
+  [instagramAnalyticsProvider.platform, instagramAnalyticsProvider],
+  [threadsAnalyticsProvider.platform, threadsAnalyticsProvider]
 ]);
 
 const responseCache = new TtlCache<SocialAccountPostsResult[]>(RESPONSE_CACHE_TTL_MS, RESPONSE_CACHE_MAX_ENTRIES);
