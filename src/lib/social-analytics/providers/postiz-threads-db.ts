@@ -184,9 +184,13 @@ export function decryptPostizToken(rawToken: string): string {
   }
 }
 
-export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
+export async function loadPostizIntegrationAccountsFromDb(
+  providerIdentifier: string,
+  options?: { namePriority?: "profile_first" | "name_first" }
+): Promise<PostizThreadsAccount[]> {
   const pool = getPostizReadOnlyPool();
   const orgId = (process.env.POSTIZ_ORGANIZATION_ID || "").trim();
+  const namePriority = options?.namePriority ?? "profile_first";
 
   const sql = orgId
     ? `
@@ -197,10 +201,10 @@ export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAc
         "customName" AS custom_name,
         "token"
       FROM "Integration"
-      WHERE "providerIdentifier" = 'threads'
+      WHERE "providerIdentifier" = $1
         AND "deletedAt" IS NULL
         AND "disabled" = false
-        AND "organizationId" = $1
+        AND "organizationId" = $2
       ORDER BY
         CASE WHEN "tokenExpiration" IS NULL OR "tokenExpiration" > NOW() THEN 0 ELSE 1 END ASC,
         "updatedAt" DESC NULLS LAST,
@@ -214,7 +218,7 @@ export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAc
         "customName" AS custom_name,
         "token"
       FROM "Integration"
-      WHERE "providerIdentifier" = 'threads'
+      WHERE "providerIdentifier" = $1
         AND "deletedAt" IS NULL
         AND "disabled" = false
       ORDER BY
@@ -225,12 +229,14 @@ export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAc
 
   let rows: RawPostizIntegrationRow[];
   try {
-    const result = orgId ? await pool.query(sql, [orgId]) : await pool.query(sql);
+    const result = orgId
+      ? await pool.query(sql, [providerIdentifier, orgId])
+      : await pool.query(sql, [providerIdentifier]);
     rows = Array.isArray(result.rows) ? (result.rows as RawPostizIntegrationRow[]) : [];
   } catch (error) {
     if (error instanceof SocialAnalyticsError) throw error;
     throw new SocialAnalyticsError(
-      "Could not read Threads accounts from the Postiz database.",
+      `Could not read ${providerIdentifier} accounts from the Postiz database.`,
       502,
       "POSTIZ_DB_ERROR"
     );
@@ -248,14 +254,25 @@ export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAc
     const profile = typeof row.profile === "string" && row.profile.trim() ? row.profile.trim() : null;
     const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : null;
     const customName = typeof row.custom_name === "string" && row.custom_name.trim() ? row.custom_name.trim() : null;
+    const accountName = namePriority === "name_first"
+      ? (name ?? customName ?? profile ?? id)
+      : (profile ?? name ?? customName ?? id);
 
     accountsById.set(id, {
       id,
-      name: profile ?? name ?? customName ?? id,
+      name: accountName,
       accessToken,
       canReadInsights: true
     });
   }
 
   return Array.from(accountsById.values());
+}
+
+export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
+  return loadPostizIntegrationAccountsFromDb("threads", { namePriority: "profile_first" });
+}
+
+export async function loadLinkedInPageAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
+  return loadPostizIntegrationAccountsFromDb("linkedin-page", { namePriority: "name_first" });
 }

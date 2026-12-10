@@ -51,11 +51,18 @@ function loadStack(options = {}) {
     "./meta-graph": metaGraph,
     "./postiz-threads-db": postizThreadsDb
   });
+  const linkedin = compileModule("../src/lib/social-analytics/providers/linkedin.ts", {
+    "../cache": cache,
+    "../types": types,
+    "./meta-graph": metaGraph,
+    "./postiz-threads-db": postizThreadsDb
+  });
   const analytics = compileModule("../src/lib/social-analytics/index.ts", {
     "./cache": cache,
     "./providers/facebook": facebook,
     "./providers/instagram": instagram,
     "./providers/threads": threads,
+    "./providers/linkedin": linkedin,
     "./types": types
   });
   const http = compileModule("../src/lib/social-analytics/http.ts", {
@@ -92,7 +99,8 @@ function withEnv(t, overrides) {
     "POSTIZ_DATABASE_URL",
     "POSTIZ_DATABASE_SSL",
     "POSTIZ_ORGANIZATION_ID",
-    "POSTIZ_ENCRYPTION_KEY"
+    "POSTIZ_ENCRYPTION_KEY",
+    "LINKEDIN_API_VERSION"
   ];
   const previous = new Map(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) {
@@ -1434,7 +1442,7 @@ test("Threads Postiz read-only Postgres integration loads plain and enc:v1 token
   assert.equal(poolConfigs.length, 1);
   assert.equal(poolConfigs[0].options, "-c default_transaction_read_only=on");
   assert.deepEqual(poolConfigs[0].ssl, { rejectUnauthorized: false });
-  assert.deepEqual(queries[0].params, ["org_polaris_1"]);
+  assert.deepEqual(queries[0].params, ["threads", "org_polaris_1"]);
   assert.equal(meCalls, 1); // Only the 1 env token calls /me; Postiz DB accounts skip /me!
 
   const accBody = JSON.parse(rawAcc);
@@ -1553,4 +1561,224 @@ test("Threads Postiz DB reloads token seamlessly when Postiz rotates a cached to
   assert.equal(errRes.status, 503);
   const errBody = await errRes.json();
   assert.equal(errBody.code, "POSTIZ_ENCRYPTION_KEY_REQUIRED");
+});
+
+test("LinkedIn Page accounts, share+ugcPost batched stats, dark-ad/draft filtering, offset pagination, and token reload", async (t) => {
+  const queries = [];
+  let dbReadCount = 0;
+
+  class LinkedInMockPool {
+    async query(sql, params) {
+      dbReadCount++;
+      queries.push({ sql, params });
+      return {
+        rows: [
+          {
+            internal_id: "linkedin-page_invalid_placeholder",
+            profile: "placeholder",
+            name: "Should Be Skipped",
+            custom_name: null,
+            token: "LI_SKIP"
+          },
+          {
+            internal_id: "81501669",
+            profile: "wikifx-eng",
+            name: "WikiFX-ENG",
+            custom_name: null,
+            token: dbReadCount === 1 ? "LI_TOKEN_OLD_81501669" : "LI_TOKEN_FRESH_81501669"
+          },
+          {
+            internal_id: "111789201",
+            profile: "wikifx-africa",
+            name: null,
+            custom_name: "WikiFX Africa Custom",
+            token: "LI_TOKEN_111789201"
+          }
+        ]
+      };
+    }
+    async end() {}
+  }
+
+  const { analytics, accountsRoute, route } = loadStack({ mockPg: { Pool: LinkedInMockPool } });
+  analytics.clearSocialAnalyticsCaches();
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+
+  // Unconfigured POSTIZ_DATABASE_URL -> 503
+  withEnv(t, { SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN });
+  const unconfigured = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=linkedin", { headers })
+  );
+  assert.equal(unconfigured.status, 503);
+
+  process.env.POSTIZ_DATABASE_URL = "postgresql://polaris_ro:secret@127.0.0.1:5432/postiz";
+  process.env.LINKEDIN_API_VERSION = "202611";
+
+  const statsUrls = [];
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    assert.equal(new URL(url).origin, "https://api.linkedin.com");
+    assert.equal(init.headers["Linkedin-Version"], "202611");
+    assert.equal(init.headers["X-Restli-Protocol-Version"], "2.0.0");
+
+    if (url.includes("/rest/posts")) {
+      if (init.headers.Authorization === "Bearer LI_TOKEN_OLD_81501669") {
+        // Trigger automatic Postiz DB reload + retry with rotated token
+        return jsonHttpResponse({ message: "Expired access token" }, 401);
+      }
+      if (url.includes("81501669")) {
+        assert.equal(init.headers.Authorization, "Bearer LI_TOKEN_FRESH_81501669");
+        return jsonHttpResponse({
+          elements: [
+            {
+              id: "urn:li:share:7536000000000000001",
+              publishedAt: Date.parse("2026-12-09T10:00:00.000Z"),
+              lifecycleState: "PUBLISHED",
+              distribution: { feedDistribution: "MAIN_FEED" }
+            },
+            {
+              // Dark ad post (NONE) must be skipped
+              id: "urn:li:share:7536000000000000002",
+              publishedAt: Date.parse("2026-12-09T09:00:00.000Z"),
+              lifecycleState: "PUBLISHED",
+              distribution: { feedDistribution: "NONE" }
+            },
+            {
+              // Unpublished draft must be skipped
+              id: "urn:li:share:7536000000000000003",
+              publishedAt: Date.parse("2026-12-09T08:00:00.000Z"),
+              lifecycleState: "DRAFT",
+              distribution: { feedDistribution: "MAIN_FEED" }
+            },
+            {
+              id: "urn:li:ugcPost:7536000000000000004",
+              createdAt: Date.parse("2026-12-08T12:00:00.000Z"),
+              lifecycleState: "PUBLISHED",
+              distribution: { feedDistribution: "MAIN_FEED" }
+            }
+          ],
+          paging: {
+            start: 0,
+            count: 4,
+            links: [
+              { rel: "next", href: "/rest/posts?q=author&author=urn%3Ali%3Aorganization%3A81501669&count=4&start=6" }
+            ]
+          }
+        });
+      }
+      if (url.includes("111789201")) {
+        return jsonHttpResponse({ message: "Forbidden" }, 403);
+      }
+    }
+
+    if (url.includes("/rest/organizationalEntityShareStatistics")) {
+      statsUrls.push(url);
+      // Rest.li List(...) delimiters must not be percent-encoded
+      assert.equal(url.includes("List("), true);
+      assert.equal(url.includes("&count=1"), true);
+      if (url.includes("shares=List(")) {
+        return jsonHttpResponse({
+          elements: [
+            {
+              share: "urn:li:share:7536000000000000001",
+              totalShareStatistics: {
+                impressionCount: 307,
+                uniqueImpressionsCount: 169,
+                likeCount: 5,
+                commentCount: 2,
+                shareCount: 1
+              }
+            }
+          ]
+        });
+      }
+      if (url.includes("ugcPosts=List(")) {
+        return jsonHttpResponse({
+          elements: [
+            {
+              ugcPost: "urn:li:ugcPost:7536000000000000004",
+              totalShareStatistics: {
+                impressionCount: 85,
+                likeCount: 3,
+                commentCount: 0,
+                shareCount: 2
+              }
+            }
+          ]
+        });
+      }
+    }
+
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  // 1. List accounts -> prefers name over profile and skips invalid placeholder internalId
+  const accRes = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=linkedin", { headers })
+  );
+  assert.equal(accRes.status, 200);
+  const rawAcc = await accRes.text();
+  assert.equal(rawAcc.includes("LI_TOKEN_"), false);
+  const accBody = JSON.parse(rawAcc);
+  assert.deepEqual(queries[0].params, ["linkedin-page"]);
+  assert.deepEqual(accBody.accounts, [
+    { accountId: "81501669", accountName: "WikiFX-ENG", platform: "linkedin", canReadInsights: true },
+    { accountId: "111789201", accountName: "WikiFX Africa Custom", platform: "linkedin", canReadInsights: true }
+  ]);
+
+  // 2. Single account fetch triggers token reload on 401, filters dark ads & drafts, enriches both share + ugcPost
+  const postRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=linkedin&accountId=81501669&since=2026-12-01&until=2026-12-10&limit=2", {
+      headers
+    })
+  );
+  assert.equal(postRes.status, 200);
+  const postBody = await postRes.json();
+  assert.equal(dbReadCount, 2); // initial accounts load + automatic reload on 401
+  assert.equal(statsUrls.length, 2); // 1 batch for shares, 1 batch for ugcPosts
+  assert.deepEqual(postBody.accounts[0].pagination, { nextCursor: "6", hasMore: true });
+  assert.deepEqual(postBody.accounts[0].posts, [
+    {
+      postId: "urn:li:share:7536000000000000001",
+      url: "https://www.linkedin.com/feed/update/urn:li:share:7536000000000000001",
+      publishedAt: "2026-12-09T10:00:00.000Z",
+      metrics: { views: 307, likes: 5, comments: 2, shares: 1 }
+    },
+    {
+      postId: "urn:li:ugcPost:7536000000000000004",
+      url: "https://www.linkedin.com/feed/update/urn:li:ugcPost:7536000000000000004",
+      publishedAt: "2026-12-08T12:00:00.000Z",
+      metrics: { views: 85, likes: 3, comments: 0, shares: 2 }
+    }
+  ]);
+
+  // 3. Invalid non-numeric cursor returns 400
+  const badCursor = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=linkedin&accountId=81501669&cursor=not-an-offset", {
+      headers
+    })
+  );
+  assert.equal(badCursor.status, 400);
+
+  // 4. Multi-account fetch isolates per-page 403 error
+  const multiRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=linkedin&since=2026-12-01&until=2026-12-10&limit=2", {
+      headers
+    })
+  );
+  assert.equal(multiRes.status, 200);
+  const multiBody = await multiRes.json();
+  assert.equal(multiBody.accounts.length, 2);
+  assert.equal(multiBody.accounts[0].posts.length, 2);
+  assert.equal(multiBody.accounts[1].accountId, "111789201");
+  assert.deepEqual(multiBody.accounts[1].posts, []);
+  assert.match(multiBody.accounts[1].error, /permissions/i);
+
+  // 5. Unknown accountId returns 404
+  const notFound = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=linkedin&accountId=99999999&since=2026-12-01&until=2026-12-10", {
+      headers
+    })
+  );
+  assert.equal(notFound.status, 404);
 });
