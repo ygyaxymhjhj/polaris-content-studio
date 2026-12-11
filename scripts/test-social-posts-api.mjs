@@ -63,6 +63,12 @@ function loadStack(options = {}) {
     "./meta-graph": metaGraph,
     "./postiz-threads-db": postizThreadsDb
   });
+  const youtube = compileModule("../src/lib/social-analytics/providers/youtube.ts", {
+    "../cache": cache,
+    "../types": types,
+    "./meta-graph": metaGraph,
+    "./postiz-threads-db": postizThreadsDb
+  });
   const analytics = compileModule("../src/lib/social-analytics/index.ts", {
     "./cache": cache,
     "./providers/facebook": facebook,
@@ -70,6 +76,7 @@ function loadStack(options = {}) {
     "./providers/threads": threads,
     "./providers/linkedin": linkedin,
     "./providers/x": x,
+    "./providers/youtube": youtube,
     "./types": types
   });
   const http = compileModule("../src/lib/social-analytics/http.ts", {
@@ -109,7 +116,9 @@ function withEnv(t, overrides) {
     "POSTIZ_ENCRYPTION_KEY",
     "LINKEDIN_API_VERSION",
     "X_API_KEY",
-    "X_API_SECRET"
+    "X_API_SECRET",
+    "YOUTUBE_CLIENT_ID",
+    "YOUTUBE_CLIENT_SECRET"
   ];
   const previous = new Map(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) {
@@ -2150,4 +2159,288 @@ test("X posts fetch filters thread self-replies, keeps quote tweets, sums retwee
     })
   );
   assert.equal(notFoundRes.status, 404);
+});
+
+test("YouTube channels listing, OAuth refresh caching, public-only filtering, Analytics shares enrichment & graceful degradation, pagination, and error isolation", async (t) => {
+  const queries = [];
+  let dbReads = 0;
+
+  class YouTubeMockPool {
+    async query(sql, params) {
+      dbReads++;
+      queries.push({ sql, params });
+      return {
+        rows: [
+          {
+            // Non-UC placeholder (e.g. inBetweenSteps numeric Google user ID) must be skipped
+            internal_id: "104391125168849146278",
+            profile: null,
+            name: "Incomplete Auth",
+            custom_name: null,
+            token: "YT_SKIP",
+            refresh_token: "YT_REF_SKIP",
+            token_expiration: new Date("2026-10-30T00:00:00Z")
+          },
+          {
+            internal_id: "UCX5dWc_205-U46gpeYoC4hA",
+            profile: "@wikifxarab",
+            name: "WikiFX Arab",
+            custom_name: null,
+            token: "YT_EXPIRED_ACCESS_1",
+            refresh_token: "YT_REFRESH_1",
+            token_expiration: new Date("2026-11-17T00:00:00Z")
+          },
+          {
+            internal_id: "UCrIMtYcznhbEUXjXW3hYlvA",
+            profile: "@wikifx",
+            name: "外匯天眼",
+            custom_name: null,
+            token: "YT_EXPIRED_ACCESS_2",
+            refresh_token: "YT_REFRESH_2",
+            token_expiration: new Date("2026-11-05T00:00:00Z")
+          },
+          {
+            internal_id: "UCSBYoQ8QWOn6Nd5k-FfLidA",
+            profile: "@wikifxvietnam",
+            name: "WikiFX Việt Nam",
+            custom_name: null,
+            token: "YT_EXPIRED_ACCESS_3",
+            refresh_token: "YT_REFRESH_REVOKED",
+            token_expiration: new Date("2026-10-29T00:00:00Z")
+          }
+        ]
+      };
+    }
+    async end() {}
+  }
+
+  const { analytics, accountsRoute, route } = loadStack({ mockPg: { Pool: YouTubeMockPool } });
+  analytics.clearSocialAnalyticsCaches();
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+
+  // Missing YOUTUBE_CLIENT_ID / SECRET -> 503
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    POSTIZ_DATABASE_URL: "postgresql://polaris_ro:secret@127.0.0.1:5432/postiz"
+  });
+  const unconf = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=youtube", { headers })
+  );
+  assert.equal(unconf.status, 503);
+
+  process.env.YOUTUBE_CLIENT_ID = "TEST_YT_CLIENT_ID";
+  process.env.YOUTUBE_CLIENT_SECRET = "TEST_YT_CLIENT_SECRET";
+
+  let refreshCalls1 = 0;
+  let playlistCalls = 0;
+  let analyticsCalls = 0;
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+
+    if (url === "https://oauth2.googleapis.com/token") {
+      const form = new URLSearchParams(init.body);
+      assert.equal(form.get("client_id"), "TEST_YT_CLIENT_ID");
+      assert.equal(form.get("client_secret"), "TEST_YT_CLIENT_SECRET");
+      assert.equal(form.get("grant_type"), "refresh_token");
+      const ref = form.get("refresh_token");
+      if (ref === "YT_REFRESH_1") {
+        refreshCalls1++;
+        return jsonHttpResponse({ access_token: "YT_FRESH_ACCESS_1", expires_in: 3599 });
+      }
+      if (ref === "YT_REFRESH_2") {
+        return jsonHttpResponse({ access_token: "YT_FRESH_ACCESS_2", expires_in: 3599 });
+      }
+      if (ref === "YT_REFRESH_REVOKED") {
+        return jsonHttpResponse({ error: "invalid_grant", error_description: "Token revoked" }, 400);
+      }
+    }
+
+    if (url.startsWith("https://www.googleapis.com/youtube/v3/channels")) {
+      const parsed = new URL(url);
+      const id = parsed.searchParams.get("id");
+      if (id === "UCX5dWc_205-U46gpeYoC4hA") {
+        assert.equal(init.headers.Authorization, "Bearer YT_FRESH_ACCESS_1");
+        return jsonHttpResponse({
+          items: [{ id, contentDetails: { relatedPlaylists: { uploads: "UUX5dWc_205-U46gpeYoC4hA" } } }]
+        });
+      }
+      if (id === "UCrIMtYcznhbEUXjXW3hYlvA") {
+        assert.equal(init.headers.Authorization, "Bearer YT_FRESH_ACCESS_2");
+        return jsonHttpResponse({
+          items: [{ id, contentDetails: { relatedPlaylists: { uploads: "UUrIMtYcznhbEUXjXW3hYlvA" } } }]
+        });
+      }
+    }
+
+    if (url.startsWith("https://www.googleapis.com/youtube/v3/playlistItems")) {
+      playlistCalls++;
+      const parsed = new URL(url);
+      const plId = parsed.searchParams.get("playlistId");
+      const pageToken = parsed.searchParams.get("pageToken");
+      const maxResults = Number(parsed.searchParams.get("maxResults"));
+
+      if (plId === "UUX5dWc_205-U46gpeYoC4hA") {
+        if (!pageToken) {
+          // limit=2 -> page 1 asks maxResults=2, returns 1 public + 1 private (filtered) -> page 2 asks maxResults=1
+          assert.equal(maxResults, 2);
+          return jsonHttpResponse({
+            items: [
+              { contentDetails: { videoId: "vidPublic1", videoPublishedAt: "2026-12-09T10:00:00Z" } },
+              { contentDetails: { videoId: "vidPrivate", videoPublishedAt: "2026-12-08T10:00:00Z" } }
+            ],
+            nextPageToken: "YT_PAGE_2="
+          });
+        }
+        if (pageToken === "YT_PAGE_2=") {
+          assert.equal(maxResults, 1);
+          return jsonHttpResponse({
+            items: [
+              { contentDetails: { videoId: "vidPublic2", videoPublishedAt: "2026-12-07T10:00:00Z" } }
+            ],
+            nextPageToken: "YT_PAGE_3="
+          });
+        }
+      }
+
+      if (plId === "UUrIMtYcznhbEUXjXW3hYlvA") {
+        return jsonHttpResponse({
+          items: [
+            { contentDetails: { videoId: "vidTw1", videoPublishedAt: "2026-12-08T08:00:00Z" } }
+          ]
+        });
+      }
+    }
+
+    if (url.startsWith("https://www.googleapis.com/youtube/v3/videos")) {
+      const parsed = new URL(url);
+      const ids = parsed.searchParams.get("id").split(",");
+      const catalog = {
+        vidPublic1: {
+          id: "vidPublic1",
+          snippet: { publishedAt: "2026-12-09T10:00:00Z" },
+          status: { privacyStatus: "public" },
+          statistics: { viewCount: "273", likeCount: "12", commentCount: "3" }
+        },
+        vidPrivate: {
+          id: "vidPrivate",
+          snippet: { publishedAt: "2026-12-08T10:00:00Z" },
+          status: { privacyStatus: "private" },
+          statistics: { viewCount: "0", likeCount: "0", commentCount: "0" }
+        },
+        vidPublic2: {
+          id: "vidPublic2",
+          snippet: { publishedAt: "2026-12-07T10:00:00Z" },
+          status: { privacyStatus: "public" },
+          // commentCount omitted (comments disabled -> null), absent in Analytics rows -> shares=0
+          statistics: { viewCount: "5", likeCount: "0" }
+        },
+        vidTw1: {
+          id: "vidTw1",
+          snippet: { publishedAt: "2026-12-08T08:00:00Z" },
+          status: { privacyStatus: "public" },
+          statistics: { viewCount: "42", likeCount: "4", commentCount: "1" }
+        }
+      };
+      return jsonHttpResponse({ items: ids.map((id) => catalog[id]).filter(Boolean) });
+    }
+
+    if (url.startsWith("https://youtubeanalytics.googleapis.com/v2/reports")) {
+      analyticsCalls++;
+      const parsed = new URL(url);
+      if (parsed.searchParams.get("ids") === "channel==UCX5dWc_205-U46gpeYoC4hA") {
+        // Returns row for vidPublic1 (shares=2) and omits vidPublic2 (newly published -> fills 0)
+        return jsonHttpResponse({
+          columnHeaders: [
+            { name: "video", columnType: "DIMENSION", dataType: "STRING" },
+            { name: "shares", columnType: "METRIC", dataType: "INTEGER" }
+          ],
+          rows: [["vidPublic1", 2]]
+        });
+      }
+      // Simulate Analytics 403 on channel 2 -> shares degrades gracefully to null while views/likes/comments survive
+      return jsonHttpResponse({ error: { code: 403, message: "Forbidden" } }, 403);
+    }
+
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  // 1. Accounts listing: name_first, skips non-UC ID, never leaks tokens or refresh tokens
+  const accRes = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=youtube", { headers })
+  );
+  assert.equal(accRes.status, 200);
+  const rawAcc = await accRes.text();
+  assert.equal(rawAcc.includes("YT_EXPIRED_ACCESS_"), false);
+  assert.equal(rawAcc.includes("YT_REFRESH_"), false);
+  const accBody = JSON.parse(rawAcc);
+  assert.equal(accBody.platform, "youtube");
+  assert.deepEqual(queries[0].params, ["youtube"]);
+  assert.deepEqual(accBody.accounts, [
+    { accountId: "UCX5dWc_205-U46gpeYoC4hA", accountName: "WikiFX Arab", platform: "youtube", canReadInsights: true },
+    { accountId: "UCrIMtYcznhbEUXjXW3hYlvA", accountName: "外匯天眼", platform: "youtube", canReadInsights: true },
+    { accountId: "UCSBYoQ8QWOn6Nd5k-FfLidA", accountName: "WikiFX Việt Nam", platform: "youtube", canReadInsights: true }
+  ]);
+
+  // 2. Single channel fetch: refreshes token once, filters private video, tops up from page 2, enriches shares (2 & 0)
+  const postRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=youtube&accountId=UCX5dWc_205-U46gpeYoC4hA&since=2026-12-01&until=2026-12-10&limit=2", {
+      headers
+    })
+  );
+  assert.equal(postRes.status, 200);
+  const postBody = await postRes.json();
+  assert.equal(refreshCalls1, 1);
+  assert.equal(playlistCalls, 2);
+  assert.equal(analyticsCalls, 1);
+  assert.deepEqual(postBody.accounts[0].pagination, { nextCursor: "YT_PAGE_3=", hasMore: true });
+  assert.deepEqual(postBody.accounts[0].posts, [
+    {
+      postId: "vidPublic1",
+      url: "https://www.youtube.com/watch?v=vidPublic1",
+      publishedAt: "2026-12-09T10:00:00.000Z",
+      metrics: { views: 273, likes: 12, comments: 3, shares: 2 }
+    },
+    {
+      postId: "vidPublic2",
+      url: "https://www.youtube.com/watch?v=vidPublic2",
+      publishedAt: "2026-12-07T10:00:00.000Z",
+      metrics: { views: 5, likes: 0, comments: null, shares: 0 }
+    }
+  ]);
+
+  // 3. Invalid channel ID format (non-UC) -> 400
+  const badId = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=youtube&accountId=1234567890", { headers })
+  );
+  assert.equal(badId.status, 400);
+
+  // 4. Unknown valid UC channel ID -> 404
+  const notFound = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=youtube&accountId=UC0000000000000000000000", { headers })
+  );
+  assert.equal(notFound.status, 404);
+
+  // 5. Multi-channel fetch: reuses cached token for channel 1, gracefully degrades Analytics 403 -> shares:null on channel 2, isolates revoked refresh_token on channel 3
+  const multiRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=youtube&since=2026-12-01&until=2026-12-10&limit=2", {
+      headers
+    })
+  );
+  assert.equal(multiRes.status, 200);
+  const multiBody = await multiRes.json();
+  assert.equal(refreshCalls1, 1); // Reused 50-min cached access token!
+  assert.equal(multiBody.accounts.length, 3);
+  assert.equal(multiBody.accounts[0].posts.length, 2);
+  assert.deepEqual(multiBody.accounts[1].posts, [
+    {
+      postId: "vidTw1",
+      url: "https://www.youtube.com/watch?v=vidTw1",
+      publishedAt: "2026-12-08T08:00:00.000Z",
+      metrics: { views: 42, likes: 4, comments: 1, shares: null }
+    }
+  ]);
+  assert.equal(multiBody.accounts[2].accountId, "UCSBYoQ8QWOn6Nd5k-FfLidA");
+  assert.deepEqual(multiBody.accounts[2].posts, []);
+  assert.match(multiBody.accounts[2].error, /refresh token|revoked/i);
+  assert.equal(dbReads >= 2, true);
 });

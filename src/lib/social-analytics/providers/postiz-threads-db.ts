@@ -7,11 +7,15 @@ const POSTIZ_ENCRYPTED_PREFIX = "enc:v1:";
 const AES_GCM_IV_BYTES = 12;
 const AES_GCM_TAG_BYTES = 16;
 
+export const YOUTUBE_CHANNEL_ID_PATTERN = /^UC[A-Za-z0-9_-]{22}$/;
+
 export interface PostizThreadsAccount {
   id: string;
   name: string;
   profile?: string | null;
   accessToken: string;
+  refreshToken?: string | null;
+  tokenExpiration?: string | null;
   canReadInsights: boolean;
 }
 
@@ -21,6 +25,8 @@ interface RawPostizIntegrationRow {
   name?: unknown;
   custom_name?: unknown;
   token?: unknown;
+  refresh_token?: unknown;
+  token_expiration?: unknown;
 }
 
 interface GlobalPostizPoolState {
@@ -187,11 +193,23 @@ export function decryptPostizToken(rawToken: string): string {
 
 export async function loadPostizIntegrationAccountsFromDb(
   providerIdentifier: string,
-  options?: { namePriority?: "profile_first" | "name_first" }
+  options?: {
+    namePriority?: "profile_first" | "name_first";
+    includeRefreshToken?: boolean;
+    idPattern?: RegExp;
+  }
 ): Promise<PostizThreadsAccount[]> {
   const pool = getPostizReadOnlyPool();
   const orgId = (process.env.POSTIZ_ORGANIZATION_ID || "").trim();
   const namePriority = options?.namePriority ?? "profile_first";
+  const includeRefreshToken = Boolean(options?.includeRefreshToken);
+  const idPattern = options?.idPattern ?? META_NUMERIC_ID_PATTERN;
+
+  const extraColumns = includeRefreshToken
+    ? `,
+        "refreshToken" AS refresh_token,
+        "tokenExpiration" AS token_expiration`
+    : "";
 
   const sql = orgId
     ? `
@@ -200,7 +218,7 @@ export async function loadPostizIntegrationAccountsFromDb(
         "profile",
         "name",
         "customName" AS custom_name,
-        "token"
+        "token"${extraColumns}
       FROM "Integration"
       WHERE "providerIdentifier" = $1
         AND "deletedAt" IS NULL
@@ -217,7 +235,7 @@ export async function loadPostizIntegrationAccountsFromDb(
         "profile",
         "name",
         "customName" AS custom_name,
-        "token"
+        "token"${extraColumns}
       FROM "Integration"
       WHERE "providerIdentifier" = $1
         AND "deletedAt" IS NULL
@@ -247,10 +265,22 @@ export async function loadPostizIntegrationAccountsFromDb(
   for (const row of rows) {
     const id = typeof row.internal_id === "string" ? row.internal_id.trim() : "";
     const rawToken = typeof row.token === "string" ? row.token.trim() : "";
-    if (!id || !META_NUMERIC_ID_PATTERN.test(id) || !rawToken || accountsById.has(id)) continue;
+    const rawRefreshToken = typeof row.refresh_token === "string" ? row.refresh_token.trim() : "";
+    if (!id || !idPattern.test(id) || accountsById.has(id)) continue;
 
-    const accessToken = decryptPostizToken(rawToken).trim();
-    if (!accessToken) continue;
+    const accessToken = rawToken ? decryptPostizToken(rawToken).trim() : "";
+    const refreshToken = includeRefreshToken && rawRefreshToken ? decryptPostizToken(rawRefreshToken).trim() : null;
+    if (!accessToken && !refreshToken) continue;
+
+    let tokenExpiration: string | null = null;
+    if (row.token_expiration instanceof Date && !Number.isNaN(row.token_expiration.getTime())) {
+      tokenExpiration = row.token_expiration.toISOString();
+    } else if (typeof row.token_expiration === "string" && row.token_expiration.trim()) {
+      const parsed = Date.parse(row.token_expiration);
+      if (Number.isFinite(parsed)) {
+        tokenExpiration = new Date(parsed).toISOString();
+      }
+    }
 
     const profile = typeof row.profile === "string" && row.profile.trim() ? row.profile.trim() : null;
     const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : null;
@@ -264,6 +294,7 @@ export async function loadPostizIntegrationAccountsFromDb(
       name: accountName,
       profile,
       accessToken,
+      ...(includeRefreshToken ? { refreshToken, tokenExpiration } : {}),
       canReadInsights: true
     });
   }
@@ -281,4 +312,12 @@ export async function loadLinkedInPageAccountsFromPostizDb(): Promise<PostizThre
 
 export async function loadXAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
   return loadPostizIntegrationAccountsFromDb("x", { namePriority: "profile_first" });
+}
+
+export async function loadYouTubeAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
+  return loadPostizIntegrationAccountsFromDb("youtube", {
+    namePriority: "name_first",
+    includeRefreshToken: true,
+    idPattern: YOUTUBE_CHANNEL_ID_PATTERN
+  });
 }
