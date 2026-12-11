@@ -57,12 +57,19 @@ function loadStack(options = {}) {
     "./meta-graph": metaGraph,
     "./postiz-threads-db": postizThreadsDb
   });
+  const x = compileModule("../src/lib/social-analytics/providers/x.ts", {
+    "../cache": cache,
+    "../types": types,
+    "./meta-graph": metaGraph,
+    "./postiz-threads-db": postizThreadsDb
+  });
   const analytics = compileModule("../src/lib/social-analytics/index.ts", {
     "./cache": cache,
     "./providers/facebook": facebook,
     "./providers/instagram": instagram,
     "./providers/threads": threads,
     "./providers/linkedin": linkedin,
+    "./providers/x": x,
     "./types": types
   });
   const http = compileModule("../src/lib/social-analytics/http.ts", {
@@ -78,7 +85,7 @@ function loadStack(options = {}) {
     "@/lib/social-analytics": analytics,
     "@/lib/social-analytics/http": http
   });
-  return { analytics, route, accountsRoute };
+  return { analytics, route, accountsRoute, xProvider: x };
 }
 
 function jsonHttpResponse(body, status = 200) {
@@ -100,7 +107,9 @@ function withEnv(t, overrides) {
     "POSTIZ_DATABASE_SSL",
     "POSTIZ_ORGANIZATION_ID",
     "POSTIZ_ENCRYPTION_KEY",
-    "LINKEDIN_API_VERSION"
+    "LINKEDIN_API_VERSION",
+    "X_API_KEY",
+    "X_API_SECRET"
   ];
   const previous = new Map(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) {
@@ -1781,4 +1790,364 @@ test("LinkedIn Page accounts, share+ugcPost batched stats, dark-ad/draft filteri
     })
   );
   assert.equal(notFound.status, 404);
+});
+
+test("X OAuth 1.0a RFC 5849 signing, configuration guards, and account directory listing", async (t) => {
+  const queries = [];
+  class XAccountsMockPool {
+    async query(sql, params) {
+      queries.push({ sql, params });
+      return {
+        rows: [
+          {
+            internal_id: "1935622013810515968",
+            profile: "WikiFXID_Forex",
+            name: "WikiFX Indonesia",
+            custom_name: null,
+            token: "1935622013810515968-ACC_TOKEN_A:ACC_SECRET_A"
+          },
+          {
+            internal_id: "1938059726639796224",
+            profile: "WikiFX_ID",
+            name: "WikiFX Indonesia",
+            custom_name: null,
+            token: "1938059726639796224-ACC_TOKEN_B:ACC_SECRET_B"
+          },
+          {
+            internal_id: "2125430404450856961",
+            profile: null,
+            name: "No Handle Fallback",
+            custom_name: null,
+            token: "2125430404450856961-ACC_TOKEN_C:ACC_SECRET_C"
+          }
+        ]
+      };
+    }
+    async end() {}
+  }
+
+  const { analytics, accountsRoute, xProvider } = loadStack({ mockPg: { Pool: XAccountsMockPool } });
+  analytics.clearSocialAnalyticsCaches();
+
+  // Deterministic RFC 5849 signature check (includes encoded query params with : and ,)
+  const testUrl = new URL("https://api.x.com/2/users/1935622013810515968/tweets");
+  testUrl.searchParams.set("max_results", "5");
+  testUrl.searchParams.set("exclude", "retweets,replies");
+  testUrl.searchParams.set("start_time", "2026-12-01T00:00:00Z");
+  const authHeader = xProvider.signOAuth1Header({
+    method: "GET",
+    url: testUrl.toString(),
+    consumerKey: "TEST_CONSUMER_KEY",
+    consumerSecret: "TEST_CONSUMER_SECRET",
+    accessToken: "TEST_ACCESS_TOKEN",
+    accessSecret: "TEST_ACCESS_SECRET",
+    nonce: "fixednonce123456",
+    timestamp: "1796800000"
+  });
+  assert.equal(authHeader.startsWith("OAuth "), true);
+  assert.equal(authHeader.includes('oauth_consumer_key="TEST_CONSUMER_KEY"'), true);
+  assert.equal(authHeader.includes('oauth_token="TEST_ACCESS_TOKEN"'), true);
+  assert.equal(authHeader.includes('oauth_signature_method="HMAC-SHA1"'), true);
+  assert.equal(authHeader.includes('oauth_version="1.0"'), true);
+  assert.equal(authHeader.includes("oauth_signature=\""), true);
+  assert.equal(authHeader.includes("TEST_CONSUMER_SECRET"), false);
+  assert.equal(authHeader.includes("TEST_ACCESS_SECRET"), false);
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+
+  // Missing X_API_KEY / X_API_SECRET even with POSTIZ_DATABASE_URL -> 503
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    POSTIZ_DATABASE_URL: "postgresql://polaris_ro:secret@127.0.0.1:5432/postiz"
+  });
+  const missingKeyRes = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=x", { headers })
+  );
+  assert.equal(missingKeyRes.status, 503);
+
+  // Configure X_API_KEY & X_API_SECRET -> 200 with profile-first unique account names and zero token leakage
+  process.env.X_API_KEY = "TEST_X_API_KEY";
+  process.env.X_API_SECRET = "TEST_X_API_SECRET";
+
+  const accRes = await accountsRoute.GET(
+    new Request("https://polaris.test/api/external/social-accounts?platform=x", { headers })
+  );
+  assert.equal(accRes.status, 200);
+  const rawAcc = await accRes.text();
+  assert.equal(rawAcc.includes("ACC_TOKEN_"), false);
+  assert.equal(rawAcc.includes("ACC_SECRET_"), false);
+  assert.equal(rawAcc.includes("TEST_X_API_SECRET"), false);
+  const accBody = JSON.parse(rawAcc);
+  assert.equal(accBody.platform, "x");
+  assert.equal(accBody.cached, false);
+  assert.deepEqual(queries[0].params, ["x"]);
+  assert.deepEqual(accBody.accounts, [
+    { accountId: "1935622013810515968", accountName: "WikiFXID_Forex", platform: "x", canReadInsights: true },
+    { accountId: "1938059726639796224", accountName: "WikiFX_ID", platform: "x", canReadInsights: true },
+    { accountId: "2125430404450856961", accountName: "No Handle Fallback", platform: "x", canReadInsights: true }
+  ]);
+});
+
+test("X posts fetch filters thread self-replies, keeps quote tweets, sums retweet+quote shares, paginates via until_id with limit<5, reloads on 401, and isolates errors", async (t) => {
+  let dbReadCount = 0;
+  class XPostsMockPool {
+    async query() {
+      dbReadCount++;
+      return {
+        rows: [
+          {
+            internal_id: "1935622013810515968",
+            profile: "WikiFXID_Forex",
+            name: "WikiFX Indonesia",
+            custom_name: null,
+            token: dbReadCount === 1
+              ? "1935622013810515968-OLD_TOK:OLD_SEC"
+              : "1935622013810515968-NEW_TOK:NEW_SEC"
+          },
+          {
+            internal_id: "2125430404450856961",
+            profile: null,
+            name: "Fallback User",
+            custom_name: null,
+            token: "2125430404450856961-OK_TOK:OK_SEC"
+          },
+          {
+            internal_id: "1303598512123179009",
+            profile: "WikiFXJP",
+            name: "WikiFX JP",
+            custom_name: null,
+            token: "1303598512123179009-CREDITS_TOK:CREDITS_SEC"
+          }
+        ]
+      };
+    }
+    async end() {}
+  }
+
+  const { analytics, route } = loadStack({ mockPg: { Pool: XPostsMockPool } });
+  analytics.clearSocialAnalyticsCaches();
+  withEnv(t, {
+    SOCIAL_ANALYTICS_API_TOKEN: VALID_API_TOKEN,
+    POSTIZ_DATABASE_URL: "postgresql://polaris_ro:secret@127.0.0.1:5432/postiz",
+    X_API_KEY: "TEST_X_API_KEY",
+    X_API_SECRET: "TEST_X_API_SECRET"
+  });
+
+  const requestedParams = [];
+  withMockFetch(t, async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const parsed = new URL(url);
+    assert.equal(parsed.origin, "https://api.x.com");
+    assert.equal(init.headers.Authorization.startsWith("OAuth "), true);
+    requestedParams.push({
+      path: parsed.pathname,
+      max_results: parsed.searchParams.get("max_results"),
+      exclude: parsed.searchParams.get("exclude"),
+      until_id: parsed.searchParams.get("until_id"),
+      start_time: parsed.searchParams.get("start_time"),
+      end_time: parsed.searchParams.get("end_time"),
+      authHasOld: init.headers.Authorization.includes("OLD_TOK")
+    });
+
+    if (parsed.pathname === "/2/users/1935622013810515968/tweets") {
+      if (init.headers.Authorization.includes("OLD_TOK")) {
+        return jsonHttpResponse({ title: "Unauthorized", status: 401 }, 401);
+      }
+      assert.equal(init.headers.Authorization.includes("NEW_TOK"), true);
+      assert.equal(parsed.searchParams.get("exclude"), "retweets,replies");
+      // X requires max_results >= 5 even when caller passes limit=2
+      assert.equal(Number(parsed.searchParams.get("max_results")) >= 5, true);
+
+      const untilId = parsed.searchParams.get("until_id");
+      if (!untilId) {
+        // Page 1: 1 original root, 2 thread self-replies (must be excluded!), 1 quote tweet (must be kept!), 1 more root (lookahead)
+        return jsonHttpResponse({
+          data: [
+            {
+              id: "2130970055710306489",
+              created_at: "2026-12-09T10:17:07.000Z",
+              public_metrics: {
+                impression_count: 150,
+                like_count: 12,
+                reply_count: 3,
+                retweet_count: 4,
+                quote_count: 2,
+                bookmark_count: 5
+              }
+            },
+            {
+              id: "2130948090601578958",
+              created_at: "2026-12-09T08:49:50.000Z",
+              referenced_tweets: [{ type: "replied_to", id: "2130947693614936091" }],
+              public_metrics: { impression_count: 1, like_count: 0, reply_count: 0, retweet_count: 0, quote_count: 0 }
+            },
+            {
+              id: "2130947693614936091",
+              created_at: "2026-12-09T08:48:15.000Z",
+              referenced_tweets: [{ type: "quoted", id: "2130900000000000000" }],
+              public_metrics: {
+                impression_count: 80,
+                like_count: 5,
+                reply_count: 1,
+                retweet_count: 1,
+                quote_count: 0
+              }
+            },
+            {
+              id: "2130926207806124502",
+              created_at: "2026-12-08T07:22:53.000Z",
+              referenced_tweets: [{ type: "replied_to", id: "2130925195728920665" }],
+              public_metrics: { impression_count: 2, like_count: 0, reply_count: 0, retweet_count: 0, quote_count: 0 }
+            },
+            {
+              id: "2130925195728920665",
+              created_at: "2026-12-08T07:18:51.000Z",
+              public_metrics: {
+                impression_count: 44,
+                like_count: 2,
+                reply_count: 0,
+                retweet_count: 0,
+                quote_count: 1
+              }
+            }
+          ],
+          meta: {
+            result_count: 5,
+            newest_id: "2130970055710306489",
+            oldest_id: "2130925195728920665",
+            next_token: "X_UPSTREAM_NEXT"
+          }
+        });
+      }
+
+      if (untilId === "2130947693614936091") {
+        // Page 2 starts strictly below the 2nd returned post (including the lookahead root post 2130925195728920665 without skipping!)
+        return jsonHttpResponse({
+          data: [
+            {
+              id: "2130926207806124502",
+              created_at: "2026-12-08T07:22:53.000Z",
+              referenced_tweets: [{ type: "replied_to", id: "2130925195728920665" }],
+              public_metrics: { impression_count: 2, like_count: 0, reply_count: 0, retweet_count: 0, quote_count: 0 }
+            },
+            {
+              id: "2130925195728920665",
+              created_at: "2026-12-08T07:18:51.000Z",
+              public_metrics: {
+                impression_count: 44,
+                like_count: 2,
+                reply_count: 0,
+                retweet_count: 0,
+                quote_count: 1
+              }
+            }
+          ],
+          meta: {
+            result_count: 2,
+            newest_id: "2130926207806124502",
+            oldest_id: "2130925195728920665"
+          }
+        });
+      }
+    }
+
+    if (parsed.pathname === "/2/users/2125430404450856961/tweets") {
+      return jsonHttpResponse({
+        data: [
+          {
+            id: "2130987025180532779",
+            created_at: "2026-12-09T11:24:33.000Z",
+            public_metrics: { impression_count: 20, like_count: 1, reply_count: 0, retweet_count: 0, quote_count: 0 }
+          }
+        ],
+        meta: { result_count: 1 }
+      });
+    }
+
+    if (parsed.pathname === "/2/users/1303598512123179009/tweets") {
+      return jsonHttpResponse({ title: "CreditsDepleted", status: 402 }, 402);
+    }
+
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const headers = { Authorization: `Bearer ${VALID_API_TOKEN}` };
+
+  // 1. Single account with limit=2: reloads DB on 401, filters self-replies, keeps quote tweet, sets nextCursor to 2nd post ID
+  const page1Res = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=x&accountId=1935622013810515968&since=2026-12-01&until=2026-12-10&limit=2", {
+      headers
+    })
+  );
+  assert.equal(page1Res.status, 200);
+  const page1Body = await page1Res.json();
+  assert.equal(dbReadCount, 2); // initial load + 1 reload on 401
+  assert.equal(page1Body.platform, "x");
+  assert.deepEqual(page1Body.accounts[0].pagination, {
+    nextCursor: "2130947693614936091",
+    hasMore: true
+  });
+  assert.deepEqual(page1Body.accounts[0].posts, [
+    {
+      postId: "2130970055710306489",
+      url: "https://x.com/WikiFXID_Forex/status/2130970055710306489",
+      publishedAt: "2026-12-09T10:17:07.000Z",
+      metrics: { views: 150, likes: 12, comments: 3, shares: 6 }
+    },
+    {
+      postId: "2130947693614936091",
+      url: "https://x.com/WikiFXID_Forex/status/2130947693614936091",
+      publishedAt: "2026-12-09T08:48:15.000Z",
+      metrics: { views: 80, likes: 5, comments: 1, shares: 1 }
+    }
+  ]);
+
+  // 2. Page 2 using nextCursor gets the remaining root post with zero overlap and hasMore=false
+  const page2Res = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=x&accountId=1935622013810515968&since=2026-12-01&until=2026-12-10&limit=2&cursor=2130947693614936091", {
+      headers
+    })
+  );
+  assert.equal(page2Res.status, 200);
+  const page2Body = await page2Res.json();
+  assert.deepEqual(page2Body.accounts[0].pagination, { nextCursor: null, hasMore: false });
+  assert.deepEqual(page2Body.accounts[0].posts, [
+    {
+      postId: "2130925195728920665",
+      url: "https://x.com/WikiFXID_Forex/status/2130925195728920665",
+      publishedAt: "2026-12-08T07:18:51.000Z",
+      metrics: { views: 44, likes: 2, comments: 0, shares: 1 }
+    }
+  ]);
+
+  // 3. Invalid non-numeric cursor returns 400
+  const badCursorRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=x&accountId=1935622013810515968&cursor=bad-cursor", {
+      headers
+    })
+  );
+  assert.equal(badCursorRes.status, 400);
+
+  // 4. Multi-account fetch handles fallback URL (i/web/status) and isolates 402 error on 3rd account
+  const multiRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=x&since=2026-12-01&until=2026-12-10&limit=2", {
+      headers
+    })
+  );
+  assert.equal(multiRes.status, 200);
+  const multiBody = await multiRes.json();
+  assert.equal(multiBody.accounts.length, 3);
+  assert.equal(multiBody.accounts[0].posts.length, 2);
+  assert.equal(multiBody.accounts[1].posts[0].url, "https://x.com/i/web/status/2130987025180532779");
+  assert.equal(multiBody.accounts[2].accountId, "1303598512123179009");
+  assert.deepEqual(multiBody.accounts[2].posts, []);
+  assert.match(multiBody.accounts[2].error, /credits|quota/i);
+
+  // 5. Unknown accountId returns 404
+  const notFoundRes = await route.GET(
+    new Request("https://polaris.test/api/external/social-posts?platform=x&accountId=999999999999&since=2026-12-01&until=2026-12-10", {
+      headers
+    })
+  );
+  assert.equal(notFoundRes.status, 404);
 });

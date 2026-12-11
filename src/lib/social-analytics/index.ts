@@ -3,6 +3,7 @@ import { facebookAnalyticsProvider } from "./providers/facebook";
 import { instagramAnalyticsProvider } from "./providers/instagram";
 import { linkedinAnalyticsProvider } from "./providers/linkedin";
 import { threadsAnalyticsProvider } from "./providers/threads";
+import { xAnalyticsProvider } from "./providers/x";
 import {
   SocialAnalyticsError,
   type SocialAccountPostsResult,
@@ -21,7 +22,8 @@ const providers = new Map<SocialAnalyticsPlatform, SocialAnalyticsProvider>([
   [facebookAnalyticsProvider.platform, facebookAnalyticsProvider],
   [instagramAnalyticsProvider.platform, instagramAnalyticsProvider],
   [threadsAnalyticsProvider.platform, threadsAnalyticsProvider],
-  [linkedinAnalyticsProvider.platform, linkedinAnalyticsProvider]
+  [linkedinAnalyticsProvider.platform, linkedinAnalyticsProvider],
+  [xAnalyticsProvider.platform, xAnalyticsProvider]
 ]);
 
 const responseCache = new TtlCache<SocialAccountPostsResult[]>(RESPONSE_CACHE_TTL_MS, RESPONSE_CACHE_MAX_ENTRIES);

@@ -10,6 +10,7 @@ const AES_GCM_TAG_BYTES = 16;
 export interface PostizThreadsAccount {
   id: string;
   name: string;
+  profile?: string | null;
   accessToken: string;
   canReadInsights: boolean;
 }
@@ -261,6 +262,7 @@ export async function loadPostizIntegrationAccountsFromDb(
     accountsById.set(id, {
       id,
       name: accountName,
+      profile,
       accessToken,
       canReadInsights: true
     });
@@ -275,4 +277,8 @@ export async function loadThreadsAccountsFromPostizDb(): Promise<PostizThreadsAc
 
 export async function loadLinkedInPageAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
   return loadPostizIntegrationAccountsFromDb("linkedin-page", { namePriority: "name_first" });
+}
+
+export async function loadXAccountsFromPostizDb(): Promise<PostizThreadsAccount[]> {
+  return loadPostizIntegrationAccountsFromDb("x", { namePriority: "profile_first" });
 }
