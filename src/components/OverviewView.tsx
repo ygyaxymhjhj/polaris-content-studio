@@ -13,6 +13,7 @@ import {
   Send
 } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
 import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
 import {
   formatPostTimestamp,
@@ -214,7 +215,8 @@ export default function OverviewView({
             <>
               <ul className="overview-accounts">
                 {accounts.slice(0, 6).map((account) => {
-                  const meta = PLATFORM_META[account.identifier as Platform];
+                  const canonical = account.platform ?? normalizeSocialPlatform(account.identifier);
+                  const meta = canonical ? PLATFORM_META[canonical as Platform] : undefined;
                   return (
                     <li key={account.id} className="overview-account-row">
                       <span className="posts-platform-mark" style={{ "--chip-accent": meta?.accent || "#71717a" } as React.CSSProperties}>

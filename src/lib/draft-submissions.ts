@@ -6,7 +6,11 @@ import { getSocialAccount, isAccountAssignedTo } from "@/lib/social-accounts";
 import { claimPostTarget, readSubmissionTarget, type ClaimTargetRow, type SubmitOutcome } from "@/lib/post-submission";
 import { databaseEpoch, getManualPost } from "@/lib/posts";
 import { createStrictDraft, fetchPostizIntegrations, fetchPostizPostDetails } from "@/lib/postiz";
+import { getPublishingEngine } from "@/lib/publishing-engines/registry";
+import { DEFAULT_POSTIZ_ENGINE_ID, type EngineStrictDraftResult, type PublishingEngineAdapter } from "@/lib/publishing-engines/types";
+import { ensureMediaOnEngine } from "@/lib/media-engine-uploads";
 import { recordSocialSubmission } from "@/lib/social-notifications";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
 import { getVideoUpload } from "@/lib/video-uploads";
 import { getImageUploads } from "@/lib/image-uploads";
 import { areImageMediaIds, imageSelectionError } from "./image-types";
@@ -16,6 +20,7 @@ import type { DraftSubmissionState, DraftSubmissionTask } from "./draft-submissi
 const utc = (date: Date) => date.toISOString().slice(0, 23).replace("T", " ");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const LEASE_MS = 300_000;
+const LEASE_RENEW_INTERVAL_MS = 60_000;
 const UNKNOWN_WARNING = "The submission result could not be confirmed. Check the publishing engine before submitting again.";
 const AUDIT_WARNING = "The draft was accepted, but local tracking could not be saved. Do not submit again.";
 
@@ -25,9 +30,15 @@ type Snapshot = {
   imageUrl: string | null;
   imageMediaIds?: string[];
   videoMediaId?: string;
+  youtubeCategoryId?: string | null;
   publishMode?: PostPublishMode;
   /** ISO UTC; present only for a scheduled post. */
   scheduledAt?: string;
+  engineId?: string;
+  externalAccountId?: string;
+  rawProvider?: string;
+  channelType?: string | null;
+  requiresReminder?: boolean;
   platform: string;
   accountName: string;
   version?: number;
@@ -40,6 +51,7 @@ interface TaskRow extends RowDataPacket {
   source_id: string;
   project_id: string | null;
   integration_id: string;
+  engine_id?: string | null;
   attempt_id: string | null;
   fingerprint: string;
   snapshot: Snapshot | string;
@@ -82,17 +94,29 @@ export async function listDraftSubmissions(ownerUserId: string, options: { ids?:
 
 async function insertTask(connection: PoolConnection, input: {
   id: string; ownerUserId: string; kind: "asset" | "manual"; sourceId: string; projectId?: string;
-  integrationId: string; attemptId?: string; requestKey: string; fingerprint: string; activeKey: string; snapshot: Snapshot;
+  integrationId: string; engineId: string; attemptId?: string; requestKey: string; fingerprint: string; activeKey: string; snapshot: Snapshot;
 }): Promise<void> {
   const now = utc(new Date());
-  await connection.execute(
-    `INSERT INTO draft_submissions
-       (id, owner_user_id, kind, source_id, project_id, integration_id, attempt_id, request_key,
-        fingerprint, active_key, snapshot, state, created_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`,
-    [input.id, input.ownerUserId, input.kind, input.sourceId, input.projectId || null, input.integrationId,
-      input.attemptId || null, input.requestKey, input.fingerprint, input.activeKey, JSON.stringify(input.snapshot), now, now]
-  );
+  if (input.engineId === DEFAULT_POSTIZ_ENGINE_ID) {
+    // Preserve exact column list for default Postiz so legacy DB schemas & test stubs work seamlessly.
+    await connection.execute(
+      `INSERT INTO draft_submissions
+         (id, owner_user_id, kind, source_id, project_id, integration_id, attempt_id, request_key,
+          fingerprint, active_key, snapshot, state, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`,
+      [input.id, input.ownerUserId, input.kind, input.sourceId, input.projectId || null, input.integrationId,
+        input.attemptId || null, input.requestKey, input.fingerprint, input.activeKey, JSON.stringify(input.snapshot), now, now]
+    );
+  } else {
+    await connection.execute(
+      `INSERT INTO draft_submissions
+         (id, owner_user_id, kind, source_id, project_id, integration_id, engine_id, attempt_id, request_key,
+          fingerprint, active_key, snapshot, state, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)`,
+      [input.id, input.ownerUserId, input.kind, input.sourceId, input.projectId || null, input.integrationId, input.engineId,
+        input.attemptId || null, input.requestKey, input.fingerprint, input.activeKey, JSON.stringify(input.snapshot), now, now]
+    );
+  }
 }
 
 type EnqueueOutcome = Exclude<SubmitOutcome, { kind: "ok" }> | { kind: "queued"; task: DraftSubmissionTask; post?: Awaited<ReturnType<typeof getManualPost>> } | Extract<SubmitOutcome, { kind: "ok" }>;
@@ -106,27 +130,38 @@ export async function enqueueManualSubmission(options: {
   expectedAuditId?: string;
 }): Promise<EnqueueOutcome> {
   const account = await getSocialAccount(options.integrationId);
-  if (!options.isAdmin && !isAccountAssignedTo(account, options.userId)) return { kind: "forbidden", message: "This social account is not assigned to you." };
+  if (!options.isAdmin && (account?.routingEnabled === false || !isAccountAssignedTo(account, options.userId))) {
+    return { kind: "forbidden", message: "This social account is not assigned to you." };
+  }
   const current = await readSubmissionTarget(database(), options.userId, options.postId, options.integrationId);
   const rejectedBinding = current?.status === "rejected" ? current : null;
   if (rejectedBinding && (!options.expectedAuditId || options.expectedAuditId !== rejectedBinding.audit_id || !rejectedBinding.postiz_post_id)) {
     return { kind: "conflict" };
   }
+  const engineId = account?.engineId || DEFAULT_POSTIZ_ENGINE_ID;
+  const platform = account?.platform || normalizeSocialPlatform(account?.rawProvider || account?.provider) || account?.provider || "unknown";
   const taskId = randomUUID();
   const claim = await claimPostTarget({
-    ...options, platform: account?.provider || "unknown", accountName: account?.accountName || options.integrationId, rejectedBinding,
+    ...options, platform, accountName: account?.accountName || options.integrationId, rejectedBinding,
     enqueue: async (connection, frozen) => {
       const imageMediaIds = frozen.imageMediaIds?.map(id => id.toLowerCase());
       await insertTask(connection, {
         id: taskId, ownerUserId: options.userId, kind: "manual", sourceId: options.postId,
-        integrationId: options.integrationId, attemptId: frozen.attemptId,
+        integrationId: options.integrationId, engineId, attemptId: frozen.attemptId,
         requestKey: digest(["manual", frozen.attemptId]), fingerprint: digest([options.postId, options.integrationId, options.expectedVersion, options.expectedAuditId,
           ...(frozen.videoMediaId ? [{ videoMediaId: frozen.videoMediaId }] : []),
           ...(imageMediaIds?.length ? [{ imageMediaIds }] : [])]),
         activeKey: digest(["manual", options.userId, options.postId, options.integrationId]),
         snapshot: { title: frozen.title, content: frozen.content, imageUrl: frozen.imageDataUrl,
           ...(imageMediaIds !== undefined ? { imageMediaIds } : {}),
-          ...(frozen.videoMediaId ? { videoMediaId: frozen.videoMediaId } : {}), platform: account?.provider || "unknown",
+          ...(frozen.videoMediaId ? { videoMediaId: frozen.videoMediaId } : {}),
+          ...(frozen.youtubeCategoryId ? { youtubeCategoryId: frozen.youtubeCategoryId } : {}),
+          engineId,
+          ...(account?.externalAccountId ? { externalAccountId: account.externalAccountId } : {}),
+          ...(account?.rawProvider ? { rawProvider: account.rawProvider } : {}),
+          ...(account?.channelType ? { channelType: account.channelType } : {}),
+          ...(account?.requiresReminder ? { requiresReminder: true } : {}),
+          platform,
           publishMode: frozen.publishMode, ...(frozen.scheduledAt ? { scheduledAt: frozen.scheduledAt } : {}),
           accountName: account?.accountName || options.integrationId, version: options.expectedVersion, rejectedBinding }
       });
@@ -150,10 +185,14 @@ export async function enqueueAssetSubmission(input: {
   if (imageMediaIds?.length && input.imageUrl) return { kind: "validation", message: "Choose uploaded images or an inline image, not both." };
   const imageUrl = imageMediaIds === undefined ? input.imageUrl || null : null;
   const account = await getSocialAccount(input.integrationId);
-  if (!input.isAdmin && !isAccountAssignedTo(account, input.userId)) return { kind: "forbidden", message: "This social account is not assigned to you." };
-  const mediaError = imageSelectionError(account?.provider || input.platform || "unknown", imageMediaIds?.length ?? Number(Boolean(imageUrl)), Boolean(input.videoMediaId));
+  if (!input.isAdmin && (account?.routingEnabled === false || !isAccountAssignedTo(account, input.userId))) {
+    return { kind: "forbidden", message: "This social account is not assigned to you." };
+  }
+  const engineId = account?.engineId || DEFAULT_POSTIZ_ENGINE_ID;
+  const platform = account?.platform || normalizeSocialPlatform(account?.rawProvider || account?.provider || input.platform) || account?.provider || input.platform || "unknown";
+  const mediaError = imageSelectionError(platform, imageMediaIds?.length ?? Number(Boolean(imageUrl)), Boolean(input.videoMediaId));
   if (mediaError) return { kind: "validation", message: mediaError };
-  if ((account?.provider || input.platform || "").toLowerCase() === "tiktok") {
+  if (platform.toLowerCase() === "tiktok") {
     const contentError = tiktokPostError(undefined, input.content, Boolean(input.videoMediaId));
     if (contentError) return { kind: "validation", message: contentError };
   }
@@ -208,10 +247,16 @@ export async function enqueueAssetSubmission(input: {
     const taskId = randomUUID();
     await insertTask(connection, {
       id: taskId, ownerUserId: input.userId, kind: "asset", sourceId: input.assetId, projectId: input.projectId,
-      integrationId: input.integrationId, requestKey, fingerprint, activeKey,
+      integrationId: input.integrationId, engineId, requestKey, fingerprint, activeKey,
       snapshot: { content: input.content, imageUrl,
         ...(imageMediaIds !== undefined ? { imageMediaIds } : {}),
-        ...(input.videoMediaId ? { videoMediaId: input.videoMediaId } : {}), platform: account?.provider || input.platform || "unknown",
+        ...(input.videoMediaId ? { videoMediaId: input.videoMediaId } : {}),
+        engineId,
+        ...(account?.externalAccountId ? { externalAccountId: account.externalAccountId } : {}),
+        ...(account?.rawProvider ? { rawProvider: account.rawProvider } : {}),
+        ...(account?.channelType ? { channelType: account.channelType } : {}),
+        ...(account?.requiresReminder ? { requiresReminder: true } : {}),
+        platform,
         accountName: account?.accountName || input.integrationId, rejectedBinding }
     });
     await connection.commit();
@@ -255,6 +300,16 @@ async function completeTask(task: TaskRow, snapshot: Snapshot, result: Completio
   finally { connection.release(); }
 }
 
+async function renewTaskLease(task: TaskRow): Promise<boolean> {
+  if (!task.lease_token) return false;
+  const now = new Date();
+  const [updated] = await database().execute<ResultSetHeader>(
+    "UPDATE draft_submissions SET lease_expires_at=?, updated_at=? WHERE id=? AND state='running' AND lease_token=? AND lease_expires_at>?",
+    [utc(new Date(now.getTime() + LEASE_MS)), utc(now), task.id, task.lease_token, utc(now)]
+  );
+  return updated.affectedRows === 1;
+}
+
 export async function recoverDraftSubmissions(): Promise<void> {
   const [expired] = await database().execute<TaskRow[]>(
     "SELECT * FROM draft_submissions WHERE state='running' AND lease_expires_at<=? LIMIT 100", [utc(new Date())]
@@ -283,29 +338,97 @@ async function claimTask(): Promise<TaskRow | null> {
   finally { connection.release(); }
 }
 
-async function verifyRejected(snapshot: Snapshot): Promise<boolean> {
+async function verifyRejected(snapshot: Snapshot, engineId: string, adapter: PublishingEngineAdapter | null): Promise<boolean> {
   const binding = snapshot.rejectedBinding;
   if (!binding) return true;
+  if (adapter && !adapter.capabilities.supportsRejectionStatus) return false;
   const submittedAt = databaseEpoch(binding.submitted_at);
   if (!submittedAt || !binding.postiz_post_id) return false;
   const publishDate = databaseEpoch(binding.postiz_publish_date);
   const dates = [submittedAt, ...(publishDate ? [publishDate] : [])];
-  const details = await fetchPostizPostDetails([binding.postiz_post_id], {
+  const range = {
     startDate: new Date(Math.min(...dates) - 86_400_000),
     endDate: new Date(Math.max(Date.now(), ...dates) + 86_400_000)
-  });
+  };
+  const details = engineId === DEFAULT_POSTIZ_ENGINE_ID
+    ? await fetchPostizPostDetails([binding.postiz_post_id], range)
+    : (await adapter!.fetchPostDetails([binding.postiz_post_id], range)).details;
   const upstream = details.get(binding.postiz_post_id);
   return upstream?.id === binding.postiz_post_id && upstream.state === "DRAFT" && upstream.saveAction === "pass";
+}
+
+interface VerifiedTargetAccount {
+  externalId: string;
+  name: string;
+  rawProvider: string;
+  platform: string;
+  channelType?: string | null;
+  requiresReminder?: boolean;
+}
+
+async function verifyLiveTargetAccount(
+  engineId: string,
+  externalAccountId: string,
+  adapter: PublishingEngineAdapter | null
+): Promise<VerifiedTargetAccount> {
+  if (engineId === DEFAULT_POSTIZ_ENGINE_ID) {
+    const live = await fetchPostizIntegrations();
+    const liveAccount = live.accounts.find((candidate) => (candidate.externalAccountId || candidate.id) === externalAccountId || candidate.id === externalAccountId);
+    if (!live.configured || live.error || !liveAccount || liveAccount.disabled) {
+      throw new Error("The target account could not be verified. No draft was created.");
+    }
+    const rawProvider = liveAccount.identifier.toLowerCase();
+    return {
+      externalId: liveAccount.externalAccountId || liveAccount.id,
+      name: liveAccount.name,
+      rawProvider,
+      platform: liveAccount.platform || normalizeSocialPlatform(rawProvider) || rawProvider
+    };
+  }
+  if (!adapter) {
+    throw new Error("The target publishing engine is not configured. No draft was created.");
+  }
+  if (adapter.getChannel) {
+    const channel = await adapter.getChannel(externalAccountId).catch(() => null);
+    if (channel && !channel.disabled) {
+      return {
+        externalId: channel.externalId,
+        name: channel.name,
+        rawProvider: channel.rawProvider,
+        platform: channel.platform || channel.rawProvider,
+        channelType: channel.channelType,
+        requiresReminder: channel.requiresReminder
+      };
+    }
+    if (channel && channel.disabled) {
+      throw new Error("The target account is disconnected or locked. No draft was created.");
+    }
+  }
+  const live = await adapter.listChannels();
+  const channel = live.accounts.find((candidate) => candidate.externalId === externalAccountId);
+  if (live.error || !channel || channel.disabled) {
+    throw new Error("The target account could not be verified. No draft was created.");
+  }
+  return {
+    externalId: channel.externalId,
+    name: channel.name,
+    rawProvider: channel.rawProvider,
+    platform: channel.platform || channel.rawProvider,
+    channelType: channel.channelType,
+    requiresReminder: channel.requiresReminder
+  };
 }
 
 async function executeTask(task: TaskRow): Promise<void> {
   const snapshot: Snapshot = typeof task.snapshot === "string" ? JSON.parse(task.snapshot) : task.snapshot;
   let createStarted = false;
   let completion: Completion | null = null;
+  let relayLeaseTimer: ReturnType<typeof setInterval> | null = null;
   try {
     const [users] = await database().execute<RowDataPacket[]>("SELECT role, disabled, display_name FROM users WHERE id=?", [task.owner_user_id]);
     const account = await getSocialAccount(task.integration_id);
-    if (!users[0] || Number(users[0].disabled) || (users[0].role !== "admin" && !isAccountAssignedTo(account, task.owner_user_id))) {
+    if (!users[0] || Number(users[0].disabled)
+      || (users[0].role !== "admin" && (account?.routingEnabled === false || !isAccountAssignedTo(account, task.owner_user_id)))) {
       throw new Error("Submission permission changed. No draft was created.");
     }
     if (task.project_id) {
@@ -322,12 +445,16 @@ async function executeTask(task: TaskRow): Promise<void> {
     const images = snapshot.imageMediaIds !== undefined ? await getImageUploads(task.owner_user_id, snapshot.imageMediaIds) : undefined;
     const video = snapshot.videoMediaId ? await getVideoUpload(task.owner_user_id, snapshot.videoMediaId) : null;
     if (snapshot.videoMediaId && !video) throw new Error("The video attachment is unavailable in this account. No draft was created.");
-    const live = await fetchPostizIntegrations();
-    const liveAccount = live.accounts.find(candidate => candidate.id === task.integration_id);
-    if (!live.configured || live.error || !liveAccount || liveAccount.disabled) throw new Error("The target account could not be verified. No draft was created.");
-    const mediaError = imageSelectionError(liveAccount.identifier || snapshot.platform, images?.length ?? Number(Boolean(imageUrl)), Boolean(video));
+
+    const engineId = task.engine_id || account?.engineId || snapshot.engineId || DEFAULT_POSTIZ_ENGINE_ID;
+    const externalAccountId = account?.externalAccountId || snapshot.externalAccountId || task.integration_id;
+    const adapter = getPublishingEngine(engineId);
+
+    const liveAccount = await verifyLiveTargetAccount(engineId, externalAccountId, adapter);
+    const canonicalPlatform = normalizeSocialPlatform(liveAccount.platform || snapshot.platform) || liveAccount.platform || snapshot.platform;
+    const mediaError = imageSelectionError(canonicalPlatform, images?.length ?? Number(Boolean(imageUrl)), Boolean(video));
     if (mediaError) throw new Error(`${mediaError} No draft was created.`);
-    if (!await verifyRejected(snapshot)) throw new Error("The publishing engine no longer confirms this draft as rejected. No retry was submitted.");
+    if (!await verifyRejected(snapshot, engineId, adapter)) throw new Error("The publishing engine no longer confirms this draft as rejected. No retry was submitted.");
     if (snapshot.rejectedBinding) {
       const [bindings] = await database().execute<RowDataPacket[]>(
         `SELECT a.id FROM social_publishes a JOIN social_post_tracking tracking ON tracking.publish_audit_id=a.id
@@ -350,24 +477,98 @@ async function executeTask(task: TaskRow): Promise<void> {
       );
       if (!targets.length) throw new Error("The frozen submission binding changed. No draft was created.");
     }
+
+    // Ensure media exists on the target engine BEFORE createStarted=true so relay failures stay safely retryable.
+    let resolvedImages: Array<{ id: string; path: string }> | undefined;
+    let resolvedVideo: { id: string; path: string } | undefined;
+    if (engineId === DEFAULT_POSTIZ_ENGINE_ID && !adapter) {
+      // Pure mock fallback when POSTIZ_API_URL is unset in tests that stub @/lib/postiz directly.
+      resolvedImages = images?.map((image) => ({ id: image.postizMediaId, path: image.postizPath }));
+      resolvedVideo = video ? { id: video.postizMediaId, path: video.postizPath } : undefined;
+    } else if (images !== undefined || video) {
+      const relayAbort = new AbortController();
+      relayLeaseTimer = setInterval(() => {
+        void renewTaskLease(task).then((ok) => { if (!ok) relayAbort.abort(); }).catch(() => relayAbort.abort());
+      }, LEASE_RENEW_INTERVAL_MS);
+      relayLeaseTimer.unref?.();
+      try {
+        if (images !== undefined) {
+          resolvedImages = [];
+          for (const image of images) {
+            const receipt = await ensureMediaOnEngine({
+              ownerUserId: task.owner_user_id,
+              mediaKind: "image",
+              mediaId: image.id,
+              targetEngineId: engineId,
+              legacyReceipt: { postizMediaId: image.postizMediaId, postizPath: image.postizPath },
+              filename: image.name,
+              signal: relayAbort.signal
+            });
+            resolvedImages.push(receipt);
+          }
+        }
+        if (video) {
+          resolvedVideo = await ensureMediaOnEngine({
+            ownerUserId: task.owner_user_id,
+            mediaKind: "video",
+            mediaId: video.id,
+            targetEngineId: engineId,
+            legacyReceipt: { postizMediaId: video.postizMediaId, postizPath: video.postizPath },
+            filename: video.name,
+            signal: relayAbort.signal
+          });
+        }
+      } finally {
+        clearInterval(relayLeaseTimer);
+        relayLeaseTimer = null;
+      }
+    }
+
     const [lease] = await database().execute<RowDataPacket[]>(
       "SELECT id FROM draft_submissions WHERE id=? AND state='running' AND lease_token=? AND lease_expires_at>?",
       [task.id, task.lease_token, utc(new Date())]
     );
     if (!lease.length) return;
     createStarted = true;
-    const result = await createStrictDraft({ integrationId: task.integration_id, title: snapshot.title, content: snapshot.content,
-      imageUrl,
-      ...(images !== undefined ? { uploadedImages: images.map(image => ({ id: image.postizMediaId, path: image.postizPath })) } : {}),
-      ...(video ? { uploadedMedia: { id: video.postizMediaId, path: video.postizPath } } : {}),
-      publishMode, ...(snapshot.scheduledAt ? { scheduledAt: snapshot.scheduledAt } : {}),
-      platform: liveAccount.identifier || snapshot.platform });
+
+    let result: EngineStrictDraftResult;
+    if (engineId === DEFAULT_POSTIZ_ENGINE_ID) {
+      result = await createStrictDraft({
+        integrationId: liveAccount.externalId,
+        title: snapshot.title,
+        content: snapshot.content,
+        imageUrl,
+        ...(resolvedImages !== undefined ? { uploadedImages: resolvedImages } : {}),
+        ...(resolvedVideo ? { uploadedMedia: resolvedVideo } : {}),
+        publishMode,
+        ...(snapshot.scheduledAt ? { scheduledAt: snapshot.scheduledAt } : {}),
+        platform: liveAccount.rawProvider || snapshot.platform
+      });
+    } else {
+      if (!adapter) throw new Error("The target publishing engine is not configured.");
+      result = await adapter.createStrictDraft({
+        externalAccountId: liveAccount.externalId,
+        title: snapshot.title,
+        content: snapshot.content,
+        imageUrl,
+        ...(resolvedImages !== undefined ? { uploadedImages: resolvedImages } : {}),
+        ...(resolvedVideo ? { uploadedMedia: resolvedVideo } : {}),
+        publishMode,
+        ...(snapshot.scheduledAt ? { scheduledAt: snapshot.scheduledAt } : {}),
+        platform: canonicalPlatform,
+        rawProvider: liveAccount.rawProvider || snapshot.rawProvider,
+        channelType: liveAccount.channelType ?? snapshot.channelType ?? null,
+        requiresReminder: liveAccount.requiresReminder ?? snapshot.requiresReminder ?? false,
+        youtubeCategoryId: snapshot.youtubeCategoryId ?? null
+      });
+    }
+
     if (result.success) {
       completion = { state: "succeeded", postId: result.postId, warning: result.warning };
       try {
         const registration = await recordSocialSubmission({
-          projectId: task.project_id || undefined, assetId: task.source_id, platform: liveAccount.identifier || snapshot.platform,
-          integrationId: task.integration_id, accountName: liveAccount.name || snapshot.accountName,
+          projectId: task.project_id || undefined, assetId: task.source_id, platform: liveAccount.rawProvider || canonicalPlatform,
+          integrationId: task.integration_id, engineId, accountName: liveAccount.name || snapshot.accountName,
           publishedBy: task.owner_user_id, publishedByName: String(users[0].display_name),
           contentPreview: snapshot.content.slice(0, 200), postizPostId: result.postId,
           status: publishMode === "draft" ? "drafted" : "queued",
@@ -382,8 +583,8 @@ async function executeTask(task: TaskRow): Promise<void> {
       if (!result.uncertain) {
         try {
           const registration = await recordSocialSubmission({ projectId: task.project_id || undefined,
-            assetId: task.source_id, platform: liveAccount.identifier || snapshot.platform, integrationId: task.integration_id,
-            accountName: liveAccount.name || snapshot.accountName, publishedBy: task.owner_user_id,
+            assetId: task.source_id, platform: liveAccount.rawProvider || canonicalPlatform, integrationId: task.integration_id,
+            engineId, accountName: liveAccount.name || snapshot.accountName, publishedBy: task.owner_user_id,
             publishedByName: String(users[0].display_name), contentPreview: snapshot.content.slice(0, 200), status: "failed" });
           completion.auditId = registration.auditId;
         } catch { /* The task itself retains a definite failure even when supplementary auditing is unavailable. */ }
@@ -392,6 +593,8 @@ async function executeTask(task: TaskRow): Promise<void> {
   } catch (error) {
     completion ??= createStarted ? { state: "unknown", warning: UNKNOWN_WARNING }
       : { state: "failed", error: error instanceof Error ? error.message : "Submission validation failed. No draft was created." };
+  } finally {
+    if (relayLeaseTimer) clearInterval(relayLeaseTimer);
   }
   if (completion) await completeTask(task, snapshot, completion);
 }

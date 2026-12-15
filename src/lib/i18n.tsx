@@ -1604,7 +1604,63 @@ const publishingCopy: Record<string, Record<UiLanguage, string>> = {
     zh: "直接授权需要发布服务的签名凭据匹配，请联系管理员检查配置。",
     vi: "Ủy quyền trực tiếp cần thông tin ký khớp với dịch vụ xuất bản. Nhờ quản trị viên kiểm tra cấu hình.",
     th: "การอนุญาตโดยตรงต้องใช้ข้อมูลรับรองการลงนามที่ตรงกับบริการเผยแพร่ ขอให้ผู้ดูแลตรวจสอบการตั้งค่า"
-  }
+  },
+  "Service default": { en: "Service default", zh: "发布服务默认值", vi: "Mặc định của dịch vụ", th: "ค่าเริ่มต้นของบริการ" },
+  "YouTube category": { en: "YouTube category (Buffer)", zh: "YouTube 视频分类（Buffer）", vi: "Danh mục YouTube (Buffer)", th: "หมวดหมู่ YouTube (Buffer)" },
+  "Film & Animation": { en: "Film & Animation", zh: "电影与动画", vi: "Phim & Hoạt hình", th: "ภาพยนตร์และแอนิเมชัน" },
+  "Autos & Vehicles": { en: "Autos & Vehicles", zh: "汽车与交通", vi: "Ô tô & Xe cộ", th: "ยานยนต์และพาหนะ" },
+  "Music": { en: "Music", zh: "音乐", vi: "Âm nhạc", th: "ดนตรี" },
+  "Pets & Animals": { en: "Pets & Animals", zh: "宠物与动物", vi: "Thú cưng & Động vật", th: "สัตว์เลี้ยงและสัตว์" },
+  "Sports": { en: "Sports", zh: "体育", vi: "Thể thao", th: "กีฬา" },
+  "Travel & Events": { en: "Travel & Events", zh: "旅行与活动", vi: "Du lịch & Sự kiện", th: "การเดินทางและกิจกรรม" },
+  "Gaming": { en: "Gaming", zh: "游戏", vi: "Trò chơi", th: "เกม" },
+  "People & Blogs": { en: "People & Blogs", zh: "人物与博客", vi: "Con người & Blog", th: "บุคคลและบล็อก" },
+  "Comedy": { en: "Comedy", zh: "喜剧", vi: "Hài kịch", th: "ตลก" },
+  "Entertainment": { en: "Entertainment", zh: "娱乐", vi: "Giải trí", th: "บันเทิง" },
+  "News & Politics": { en: "News & Politics", zh: "新闻与政治", vi: "Tin tức & Chính trị", th: "ข่าวและการเมือง" },
+  "Howto & Style": { en: "Howto & Style", zh: "教程与时尚", vi: "Hướng dẫn & Phong cách", th: "ฮาวทูและสไตล์" },
+  "Education": { en: "Education", zh: "教育", vi: "Giáo dục", th: "การศึกษา" },
+  "Science & Technology": { en: "Science & Technology", zh: "科学与技术", vi: "Khoa học & Công nghệ", th: "วิทยาศาสตร์และเทคโนโลยี" },
+  "Nonprofits & Activism": { en: "Nonprofits & Activism", zh: "公益与社会活动", vi: "Phi lợi nhuận & Hoạt động xã hội", th: "องค์กรไม่แสวงหาผลกำไร" },
+  "All services": { en: "All services", zh: "全部通道", vi: "Tất cả dịch vụ", th: "บริการทั้งหมด" },
+  "Filter by publishing service": { en: "Filter by publishing service", zh: "按发布通道筛选", vi: "Lọc theo dịch vụ xuất bản", th: "กรองตามบริการเผยแพร่" },
+  "Target publishing console": { en: "Target publishing console", zh: "接入发布控制台", vi: "Bảng điều khiển xuất bản đích", th: "คอนโซลการเผยแพร่ปลายทาง" },
+  "Connect channels directly in the external console, then refresh accounts here to assign them.": {
+    en: "Connect channels directly in the external console, then refresh accounts here to assign them.",
+    zh: "请在对应外部发布控制台绑定社媒账号，然后回到此处点击刷新并分配给成员。",
+    vi: "Kết nối kênh trực tiếp trong bảng điều khiển bên ngoài, sau đó làm mới tài khoản tại đây để phân công.",
+    th: "เชื่อมต่อช่องทางในคอนโซลภายนอกโดยตรง จากนั้นรีเฟรชบัญชีที่นี่เพื่อมอบหมายให้สมาชิก"
+  },
+  "Backup route": { en: "Backup route", zh: "备用路由", vi: "Tuyến dự phòng", th: "เส้นทางสำรอง" },
+  "Grouped": { en: "Grouped", zh: "已归组", vi: "Đã nhóm", th: "จัดกลุ่มแล้ว" },
+  "Possible duplicate": { en: "Possible duplicate", zh: "疑似同号", vi: "Có thể trùng lặp", th: "อาจซ้ำกัน" },
+  "Enable route": { en: "Enable route", zh: "设为主用", vi: "Bật tuyến", th: "เปิดใช้เส้นทาง" },
+  "Set as backup": { en: "Set as backup", zh: "设为备用", vi: "Đặt làm dự phòng", th: "ตั้งเป็นสำรอง" },
+  "Group duplicate": { en: "Group duplicate", zh: "同号归组", vi: "Nhóm trùng lặp", th: "รวมกลุ่มที่ซ้ำ" },
+  "Ungroup": { en: "Ungroup", zh: "取消归组", vi: "Bỏ nhóm", th: "ยกเลิกกลุ่ม" },
+  "Same social account already selected": { en: "Same social account already selected", zh: "已选择同一社媒账号的其他通道", vi: "Đã chọn cùng một tài khoản mạng xã hội", th: "เลือกบัญชีโซเชียลเดียวกันไปแล้ว" },
+  "Publishing service temporarily unavailable": { en: "Publishing service temporarily unavailable", zh: "所属发布通道暂不可用", vi: "Dịch vụ xuất bản tạm thời không khả dụng", th: "บริการเผยแพร่ไม่พร้อมใช้งานชั่วคราว" },
+  "Publishing service temporarily unavailable.": { en: "Publishing service temporarily unavailable.", zh: "所属发布通道暂不可用。", vi: "Dịch vụ xuất bản tạm thời không khả dụng.", th: "บริการเผยแพร่ไม่พร้อมใช้งานชั่วคราว" },
+  "Some publishing services are temporarily unavailable.": { en: "Some publishing services are temporarily unavailable.", zh: "部分发布通道暂不可用，其余通道账号仍可正常使用。", vi: "Một số dịch vụ xuất bản tạm thời không khả dụng.", th: "บริการเผยแพร่บางส่วนไม่พร้อมใช้งานชั่วคราว" },
+  "Some publishing services are temporarily unavailable. Accounts on healthy services can still submit.": {
+    en: "Some publishing services are temporarily unavailable. Accounts on healthy services can still submit.",
+    zh: "部分发布通道暂不可用，正常通道上的账号仍可继续提交。",
+    vi: "Một số dịch vụ xuất bản tạm thời không khả dụng. Tài khoản trên dịch vụ ổn định vẫn có thể gửi.",
+    th: "บริการเผยแพร่บางส่วนไม่พร้อมใช้งานชั่วคราว บัญชีบนบริการที่ปกติยังส่งได้"
+  },
+  "This account publishes via mobile app reminder rather than automatic posting.": {
+    en: "This account publishes via mobile app reminder rather than automatic posting.",
+    zh: "该账号为提醒发布模式，到点将推送手机提醒手动发布。",
+    vi: "Tài khoản này xuất bản qua nhắc nhở ứng dụng di động thay vì tự động đăng.",
+    th: "บัญชีนี้เผยแพร่ผ่านการแจ้งเตือนแอปมือถือแทนการโพสต์อัตโนมัติ"
+  },
+  "Skipped platforms with multiple accounts; choose an account per asset": {
+    en: "Skipped platforms with multiple accounts; choose an account per asset",
+    zh: "以下平台有多个可用账号，已跳过批量自动选择（请逐条指定账号）",
+    vi: "Đã bỏ qua nền tảng có nhiều tài khoản; vui lòng chọn tài khoản cho từng nội dung",
+    th: "ข้ามแพลตฟอร์มที่มีหลายบัญชี กรุณาเลือกบัญชีแยกแต่ละรายการ"
+  },
+  "Unavailable": { en: "Unavailable", zh: "不可用", vi: "Không khả dụng", th: "ไม่พร้อมใช้งาน" }
 };
 
 function presentSystemCopy(language: UiLanguage, source: string, translated: string): string {

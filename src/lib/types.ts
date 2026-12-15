@@ -37,12 +37,42 @@ export interface SocialAccountAssignee {
   name: string;
 }
 
+export type PublishingEngineType = "postiz" | "buffer";
+
+export interface EngineHealth {
+  id: string;
+  type: PublishingEngineType;
+  label: string;
+  configured: boolean;
+  ok: boolean;
+  uiUrl: string | null;
+  oauthConfigured: boolean;
+  supportsDirectOAuth: boolean;
+  error?: string;
+  accountCount?: number;
+}
+
 export interface SocialAccount {
   id: string;
   name: string;
   identifier: string;
+  /** Canonical Polaris platform normalized from the engine's raw provider. */
+  platform?: SocialPlatform;
   picture?: string;
   disabled?: boolean;
+  disabledReason?: string;
+  /** Publishing engine instance that hosts this account. */
+  engineId?: string;
+  engineType?: PublishingEngineType;
+  engineLabel?: string;
+  externalAccountId?: string;
+  handle?: string | null;
+  nativeAccountId?: string | null;
+  accountGroupId?: string | null;
+  /** False marks a backup route hidden from regular members. */
+  routingEnabled?: boolean;
+  /** True when the engine publishes via mobile reminder instead of direct auto-publish (e.g. Buffer IG personal profile). */
+  requiresReminder?: boolean;
   /** Members allowed to use this channel; empty/undefined means unassigned (admins only). */
   assignedUsers?: SocialAccountAssignee[];
 }

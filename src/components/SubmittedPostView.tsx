@@ -4,6 +4,7 @@ import Image from "next/image";
 import { useEffect, useState } from "react";
 import { useTranslation } from "@/lib/i18n";
 import { formatPostTimestamp, postPublicationLabel, type ManualPostDetail } from "@/lib/post-types";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
 import { SOCIAL_PLATFORM_META, type SocialPlatform } from "@/lib/types";
 
 export default function SubmittedPostView({ postId, onBack }: { postId: string; onBack: () => void }) {
@@ -62,11 +63,12 @@ export default function SubmittedPostView({ postId, onBack }: { postId: string; 
         {post.scheduledAt && <p className="post-editor-panel-note">{t("Scheduled at")}: {formatPostTimestamp(post.scheduledAt)}</p>}
         <ul className="post-editor-targets">
           {post.targets.map(target => {
-            const platform = SOCIAL_PLATFORM_META[target.platform as SocialPlatform]?.label || target.platform;
+            const canonical = normalizeSocialPlatform(target.platform);
+            const platform = (canonical ? SOCIAL_PLATFORM_META[canonical as SocialPlatform]?.label : null) || target.platform;
             const style = target.publicationState === "ERROR" ? "failed" : target.status;
             return <li className={`post-editor-target ${style}`} key={target.integrationId}>
               <div className="post-editor-target-name">
-                <strong>{platform} / {target.accountName}</strong>
+                <strong>{platform} / {target.accountName}{target.engineId && target.engineId !== "postiz-default" ? ` (${target.engineId})` : ""}</strong>
                 <small className={`target-state ${style}`}>{t(postPublicationLabel(target))}</small>
               </div>
               {target.publishedAt && <time dateTime={target.publishedAt}>{t("Published at")}: {formatPostTimestamp(target.publishedAt)}</time>}

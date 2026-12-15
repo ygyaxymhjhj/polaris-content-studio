@@ -1,22 +1,13 @@
 // Exercise the real storage entry points and validate their emitted target INSERT statements.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { dirname } from "node:path";
 import { test } from "node:test";
-import typescript from "typescript";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
 
-const nativeRequire = createRequire(import.meta.url);
-
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 function loadModule(relativePath, dependencies = {}) {
-  const source = readFileSync(new URL(relativePath, import.meta.url), "utf8");
-  const { outputText } = typescript.transpileModule(source, {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 }
-  });
-  const compiledModule = { exports: {} };
-  new Function("require", "module", "exports", outputText)(
-    dependency => dependencies[dependency] ?? nativeRequire(dependency), compiledModule, compiledModule.exports
-  );
-  return compiledModule.exports;
+  return loadTsModule(relativePath, dependencies, scriptsDir);
 }
 
 const postTypes = loadModule("../src/lib/post-types.ts");

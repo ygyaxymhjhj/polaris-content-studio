@@ -80,8 +80,8 @@ const virtualSource = `
     const [language, setLanguage] = useState('en');
     const t = message => translate(language, message);
     ${['socialAccounts', 'postizConfigured', 'postizUiUrl', 'postizOAuthConfigured', 'channelsLoading', 'channelsSyncedAt',
-      'channelsError', 'connectOpen', 'publishModalAsset', 'selectedAccountId', 'acceptingAssetIds'].map(state).join('\n')}
-    ${['channelRequestSequence', 'publishing', 'matchingAccounts', 'effectiveSelectedAccountId', 'loadChannels'].map(declaration).join('\n')}
+      'channelsError', 'channelsPartialError', 'engines', 'connectOpen', 'publishModalAsset', 'selectedAccountId', 'acceptingAssetIds'].map(state).join('\n')}
+    ${['channelRequestSequence', 'publishing', 'matchingAccounts', 'preferredAccountId', 'effectiveSelectedAccountId', 'loadChannels'].map(declaration).join('\n')}
     ${selectionEffect}
     ${refreshEffect};
     const [storedAssets, setAssets] = useState(${JSON.stringify(assets)});
@@ -110,7 +110,7 @@ const virtualSource = `
       <div data-testid="drawer">${drawerButton}</div>
       <button onClick={() => setLanguage('zh')}>zh</button><button onClick={() => setLanguage('en')}>en</button>
       <button onClick={() => setLanguage('vi')}>vi</button><button onClick={() => setLanguage('th')}>th</button>
-      <output data-testid="selection">{selectedAccountId}</output>
+      <output data-testid="selection">{effectiveSelectedAccountId}</output>
       <output data-testid="assets">{JSON.stringify(storedAssets)}</output>
       <output data-testid="notice">{notice}{submissionNotice}</output>
       ${modal}
@@ -228,7 +228,9 @@ try {
   assert.equal(await selected(), 'Threads second', 'Refreshing preserves a still-available matching selection');
   currentAccounts = accounts.filter(account => account.id !== 'threads-two');
   await refresh();
-  assert.equal(await selected(), 'Threads first', 'Refreshing a removed selection falls back within the same platform');
+  assert.equal(await confirm().isDisabled(), true, 'Removing a selected account must require explicit reselection');
+  await dialog.locator('.account-option-card', { hasText: 'Threads first' }).click();
+  assert.equal(await confirm().isEnabled(), true);
   currentAccounts = accounts.filter(account => account.identifier.trim().toLowerCase() !== 'threads');
   await refresh();
   assert.equal(await dialog.locator('.account-option-card').count(), 0);
@@ -285,7 +287,7 @@ try {
   for (const [platform, expectedNames] of [['linkedin', ['LinkedIn page']], ['instagram', ['Instagram desk']], ['facebook', ['Facebook desk']]]) {
     await dialog.locator('.dialog-footer').getByRole('button', { name: 'Close', exact: true }).click();
     await page.getByTestId('cards').getByRole('button', { name: platform, exact: true }).click();
-    await page.waitForFunction(() => !document.querySelector('.publish-dialog')?.textContent.includes('Loading accounts...'));
+    await dialog.locator('.account-option-card strong').first().waitFor();
     assert.deepEqual(await ids(), expectedNames);
   }
   await confirm().click();
@@ -294,10 +296,17 @@ try {
   assert.equal(submissions[0].platform, 'facebook');
   assert.equal(submissions[0].content, 'Unchanged copy');
   submissions.length = 0;
+  currentAccounts = [...accounts.filter(account => account.id !== 'facebook'), { id: 'other-brand', name: 'Other', identifier: 'facebook' }];
+  await refresh();
   await page.evaluate(() => window.testBatch());
-  assert.deepEqual(submissions.map(entry => entry.integrationId).sort(), ['facebook', 'instagram', 'linkedin-page', 'threads-one', 'x-first'].sort(), 'Batch submits only the first usable matching account per asset, including provider aliases');
+  assert.deepEqual(submissions.map(entry => entry.integrationId).sort(), ['instagram', 'linkedin-page'], 'Skip missing bindings and ambiguous platforms');
+  currentAccounts = [...currentAccounts, accounts.find(account => account.id === 'facebook')];
+  await refresh();
+  submissions.length = 0;
+  await page.evaluate(() => window.testBatch());
+  assert.deepEqual(submissions.map(entry => entry.integrationId).sort(), ['facebook', 'instagram', 'linkedin-page'], 'Use the bound account even when another brand appears first');
   assert.deepEqual(errors, []);
-  console.log('PASS: real modal JSX/hooks, card and drawer entries, provider aliases, refresh fallback/empty/errors, disabled guards, account management and batch first-match routing; no database or Postiz.');
+  console.log('PASS: real modal JSX/hooks, card and drawer entries, provider aliases, refresh reselection/empty/errors, disabled guards, account management and bound batch routing; no database or Postiz.');
 } finally {
   await browser?.close();
   await new Promise(resolveClosed => server.close(resolveClosed));

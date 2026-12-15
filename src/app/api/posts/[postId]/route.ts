@@ -6,9 +6,9 @@ import { isSameOrigin } from "@/lib/same-origin";
 import { deleteManualPost, getManualPost, getSubmittedManualPost, PostMediaValidationError, PostScheduleValidationError, sweepStaleSubmissions, updateManualPost } from "@/lib/posts";
 import { validatePostImage } from "@/lib/post-media";
 import { areImageMediaIds } from "@/lib/image-types";
-import { isAccountAssignedTo, listSocialAccounts } from "@/lib/social-accounts";
+import { findDuplicateTargetConflict, isAccountAssignedTo, listSocialAccounts, type SocialAccountRecord } from "@/lib/social-accounts";
 import { readBoundedJson } from "@/lib/request-body";
-import { MAX_POST_TARGETS, POST_CONTENT_MAX_LENGTH, POST_PUBLISH_MODES, POST_TITLE_MAX_LENGTH } from "@/lib/post-types";
+import { isValidYoutubeCategoryId, MAX_POST_TARGETS, POST_CONTENT_MAX_LENGTH, POST_PUBLISH_MODES, POST_TITLE_MAX_LENGTH } from "@/lib/post-types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,6 +28,7 @@ const updateSchema = z.object({
   videoMediaId: z.string().uuid().nullable().optional(),
   imageMediaIds: z.custom<string[]>(areImageMediaIds).optional(),
   imageName: z.string().max(POST_TITLE_MAX_LENGTH).optional(),
+  youtubeCategoryId: z.string().refine(value => isValidYoutubeCategoryId(value)).nullable().optional(),
   publishMode: z.enum(POST_PUBLISH_MODES).optional(),
   scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
   integrationIds: z.array(z.string().regex(integrationIdPattern)).max(MAX_POST_TARGETS).optional()
@@ -79,6 +80,7 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ p
   if (parsed.data.title !== undefined) patch.title = parsed.data.title.trim();
   if (parsed.data.content !== undefined) patch.content = parsed.data.content;
   if (parsed.data.videoMediaId !== undefined) patch.videoMediaId = parsed.data.videoMediaId;
+  if (parsed.data.youtubeCategoryId !== undefined) patch.youtubeCategoryId = parsed.data.youtubeCategoryId;
   if (parsed.data.publishMode !== undefined) patch.publishMode = parsed.data.publishMode;
   if (parsed.data.scheduledAt !== undefined) patch.scheduledAt = parsed.data.scheduledAt;
   if (parsed.data.imageMediaIds !== undefined) {
@@ -94,15 +96,24 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ p
   try {
     if (parsed.data.integrationIds) {
       const owners = await listSocialAccounts();
+      const selectedRecords: SocialAccountRecord[] = [];
       const targets = [];
       for (const integrationId of [...new Set(parsed.data.integrationIds)]) {
         const record = owners.get(integrationId);
         if (!record) return failure("That social account is not in the local registry yet. Refresh the account list and try again.", 400, "INVALID_TARGET");
-        if (auth.user.role !== "admin" && !isAccountAssignedTo(record, auth.user.id)) {
+        if (auth.user.role !== "admin" && (record.routingEnabled === false || !isAccountAssignedTo(record, auth.user.id))) {
           return failure("One of the selected accounts is not assigned to you. Ask an administrator to assign it.", 400, "INVALID_TARGET");
         }
-        targets.push({ integrationId, platform: record.provider || "", accountName: record.accountName || integrationId });
+        selectedRecords.push(record);
+        targets.push({
+          integrationId,
+          ...(record.engineId ? { engineId: record.engineId } : {}),
+          platform: record.platform || record.provider || "",
+          accountName: record.accountName || integrationId
+        });
       }
+      const duplicateError = findDuplicateTargetConflict(selectedRecords);
+      if (duplicateError) return failure(duplicateError, 400, "DUPLICATE_TARGET");
       patch.targets = targets;
     }
 

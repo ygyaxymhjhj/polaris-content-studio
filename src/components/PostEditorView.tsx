@@ -18,10 +18,12 @@ import { LocaleContext, translate } from "@/lib/i18n";
 import AssetImageEditor from "@/components/AssetImageEditor";
 import { imageSelectionError } from "@/lib/image-types";
 import PostAccountPicker from "@/components/PostAccountPicker";
-import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
+import { SOCIAL_PLATFORM_META as PLATFORM_META, type EngineHealth, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
 import {
   POST_CONTENT_MAX_LENGTH,
   POST_TARGET_STATUS_LABEL,
+  YOUTUBE_CATEGORIES,
   formatPostTimestamp,
   isTargetSetEditable,
   platformRuleFor,
@@ -62,8 +64,10 @@ function scheduleIso(value: string): string | null {
 export default function PostEditorView({
   postId,
   accounts,
+  engines,
   accountsLoading,
   accountsError,
+  accountsPartialError,
   postizUiUrl,
   isAdmin,
   onBack,
@@ -76,8 +80,10 @@ export default function PostEditorView({
   /** "new" starts an empty composer; the URL is upgraded to the saved id by onOpened. */
   postId: string | "new";
   accounts: Account[];
+  engines?: EngineHealth[];
   accountsLoading: boolean;
   accountsError: string;
+  accountsPartialError?: string;
   postizUiUrl: string;
   isAdmin: boolean;
   onBack: () => void;
@@ -99,6 +105,7 @@ export default function PostEditorView({
   const [image, setImage] = useState("");
   const [imageMediaIds, setImageMediaIds] = useState<string[] | undefined>(undefined);
   const [videoMediaId, setVideoMediaId] = useState<string | null>(null);
+  const [youtubeCategoryId, setYoutubeCategoryId] = useState<string | null>(null);
   const [publishMode, setPublishMode] = useState<PostPublishMode>("draft");
   const [scheduledAt, setScheduledAt] = useState("");
   const [timeZone, setTimeZone] = useState("");
@@ -155,8 +162,8 @@ export default function PostEditorView({
   const versionRef = useRef(0);
   const savedPayload = useRef("");
   const saveFlight = useRef<Promise<ManualPostDetail | null> | null>(null);
-  const payloadRef = useRef({ title, content, image, imageMediaIds, videoMediaId, publishMode, scheduledAt, imageDirty, imageName, targetIds });
-  payloadRef.current = { title, content, image, imageMediaIds, videoMediaId, publishMode, scheduledAt, imageDirty, imageName, targetIds };
+  const payloadRef = useRef({ title, content, image, imageMediaIds, videoMediaId, youtubeCategoryId, publishMode, scheduledAt, imageDirty, imageName, targetIds });
+  payloadRef.current = { title, content, image, imageMediaIds, videoMediaId, youtubeCategoryId, publishMode, scheduledAt, imageDirty, imageName, targetIds };
 
   const applyDetail = useCallback((detail: ManualPostDetail, options: { resetFields: boolean }) => {
     setPost(detail);
@@ -168,6 +175,7 @@ export default function PostEditorView({
       setImage(detail.imageMediaIds === undefined ? detail.imageUrl ?? "" : "");
       setImageMediaIds(detail.imageMediaIds);
       setVideoMediaId(detail.imageMediaIds?.length ? null : detail.videoMediaId ?? null);
+      setYoutubeCategoryId(detail.youtubeCategoryId ?? null);
       setPublishMode(detail.publishMode ?? "draft");
       setScheduledAt(localScheduleValue(detail.scheduledAt));
       setImageDirty(false);
@@ -175,7 +183,7 @@ export default function PostEditorView({
       setTargetIds(detail.targets.map((target) => target.integrationId));
     }
     savedPayload.current = JSON.stringify([detail.title.trim(), detail.content, false, detail.imageMediaIds ?? null, detail.videoMediaId ?? null,
-      detail.publishMode ?? "draft", localScheduleValue(detail.scheduledAt), detail.targets.map((target) => target.integrationId).sort().join(",")]);
+      detail.youtubeCategoryId ?? null, detail.publishMode ?? "draft", localScheduleValue(detail.scheduledAt), detail.targets.map((target) => target.integrationId).sort().join(",")]);
     setSavedRevision((revision) => revision + 1);
   }, []);
 
@@ -184,10 +192,10 @@ export default function PostEditorView({
     if (postId === "new") {
       updateDeletion({ phase: "idle" });
       setPost(null); postRef.current = null; versionRef.current = 0;
-      setTitle(""); setContent(""); setImage(""); setImageMediaIds(undefined); setVideoMediaId(null); setImageDirty(false); setImageName("");
+      setTitle(""); setContent(""); setImage(""); setImageMediaIds(undefined); setVideoMediaId(null); setYoutubeCategoryId(null); setImageDirty(false); setImageName("");
       setPublishMode("draft"); setScheduledAt("");
       setTargetIds([]);
-      savedPayload.current = JSON.stringify(["", "", false, null, null, "draft", "", ""]);
+      savedPayload.current = JSON.stringify(["", "", false, null, null, null, "draft", "", ""]);
       setSavedRevision((revision) => revision + 1);
       setLoading(false); setLoadError(""); setConflict(false); setSaveError(""); setSubmitError(""); setFrozenNotice("");
       return;
@@ -220,8 +228,8 @@ export default function PostEditorView({
 
   const payloadKey = useMemo(
     () => JSON.stringify([title.trim(), content, imageDirty ? image : false, imageMediaIds ?? null, videoMediaId ?? null,
-      publishMode, publishMode === "schedule" ? scheduledAt : "", [...targetIds].sort().join(",")]),
-    [title, content, image, imageDirty, imageMediaIds, videoMediaId, publishMode, scheduledAt, targetIds]
+      youtubeCategoryId ?? null, publishMode, publishMode === "schedule" ? scheduledAt : "", [...targetIds].sort().join(",")]),
+    [title, content, image, imageDirty, imageMediaIds, videoMediaId, youtubeCategoryId, publishMode, scheduledAt, targetIds]
   );
   // Save results live in a ref, so the re-render that setSavedRevision triggers is what makes this
   // comparison visible to the next render; savedRevision itself is not read here on purpose.
@@ -326,6 +334,7 @@ export default function PostEditorView({
       scheduledAt: payload.publishMode === "schedule" ? scheduleIso(payload.scheduledAt) : null,
       integrationIds: payload.targetIds
     };
+    if (payload.youtubeCategoryId) body.youtubeCategoryId = payload.youtubeCategoryId;
     if (payload.imageMediaIds !== undefined && !payload.videoMediaId) body.imageMediaIds = payload.imageMediaIds;
     if (payload.imageMediaIds === undefined && !payload.videoMediaId && payload.imageDirty && payload.image.startsWith("data:")) {
       body.imageDataUrl = payload.image;
@@ -344,7 +353,7 @@ export default function PostEditorView({
     const detail = data.post;
     setPost(detail); postRef.current = detail; versionRef.current = detail.version;
     savedPayload.current = JSON.stringify([sentTitle, sentContent, false, payload.imageMediaIds ?? null, payload.videoMediaId ?? null,
-      detail.publishMode ?? "draft", localScheduleValue(detail.scheduledAt), detail.targets.map((target) => target.integrationId).sort().join(",")]);
+      detail.youtubeCategoryId ?? null, detail.publishMode ?? "draft", localScheduleValue(detail.scheduledAt), detail.targets.map((target) => target.integrationId).sort().join(",")]);
     if (sentImageIncluded && payloadRef.current.imageMediaIds === undefined && payloadRef.current.image === payload.image && payloadRef.current.videoMediaId === payload.videoMediaId) {
       setImage(detail.imageUrl ?? "");
       setImageDirty(false);
@@ -366,6 +375,9 @@ export default function PostEditorView({
       scheduledAt: payload.publishMode === "schedule" ? scheduleIso(payload.scheduledAt) : null,
       integrationIds: payload.targetIds
     };
+    if ((payload.youtubeCategoryId ?? null) !== (current.youtubeCategoryId ?? null)) {
+      body.youtubeCategoryId = payload.youtubeCategoryId ?? null;
+    }
     if (payload.imageMediaIds !== undefined && !payload.videoMediaId) body.imageMediaIds = payload.imageMediaIds;
     if (payload.imageMediaIds === undefined && payload.imageDirty) {
       body.imageDataUrl = !payload.videoMediaId && payload.image ? payload.image : null;
@@ -390,7 +402,7 @@ export default function PostEditorView({
     const detail = data.post;
     setPost(detail); postRef.current = detail; versionRef.current = detail.version;
     savedPayload.current = JSON.stringify([String(body.title), String(body.content), false, payload.imageMediaIds ?? null, payload.videoMediaId ?? null,
-      detail.publishMode ?? "draft", localScheduleValue(detail.scheduledAt), detail.targets.map((target) => target.integrationId).sort().join(",")]);
+      detail.youtubeCategoryId ?? null, detail.publishMode ?? "draft", localScheduleValue(detail.scheduledAt), detail.targets.map((target) => target.integrationId).sort().join(",")]);
     if (payload.imageDirty && payloadRef.current.imageMediaIds === undefined && payloadRef.current.image === payload.image && payloadRef.current.videoMediaId === payload.videoMediaId) {
       setImage(detail.imageUrl ?? "");
       setImageDirty(false);
@@ -417,7 +429,7 @@ export default function PostEditorView({
         return null;
       }
       const key = JSON.stringify([payload.title.trim(), payload.content, payload.imageDirty ? payload.image : false, payload.imageMediaIds ?? null, payload.videoMediaId ?? null,
-        payload.publishMode, payload.publishMode === "schedule" ? payload.scheduledAt : "", [...payload.targetIds].sort().join(",")]);
+        payload.youtubeCategoryId ?? null, payload.publishMode, payload.publishMode === "schedule" ? payload.scheduledAt : "", [...payload.targetIds].sort().join(",")]);
       if (key === savedPayload.current) return current;
       operationEpoch.current += 1;
       setSaveError("");
@@ -446,7 +458,7 @@ export default function PostEditorView({
     if (editorTransition || copying || deletionBlocked || !editable || !dirty || loading || conflict || imageBusy || preparingPush || submitting.length || scheduleError) return;
     const timer = window.setTimeout(() => { void save(); }, 1200);
     return () => window.clearTimeout(timer);
-  }, [editorTransition, copying, deletionBlocked, editable, dirty, loading, conflict, imageBusy, preparingPush, submitting.length, scheduleError, save, title, content, image, imageMediaIds, videoMediaId, imageDirty, publishMode, scheduledAt, targetIds, postId]);
+  }, [editorTransition, copying, deletionBlocked, editable, dirty, loading, conflict, imageBusy, preparingPush, submitting.length, scheduleError, save, title, content, image, imageMediaIds, videoMediaId, youtubeCategoryId, imageDirty, publishMode, scheduledAt, targetIds, postId]);
 
   useEffect(() => {
     const preventLoss = (event: BeforeUnloadEvent) => {
@@ -478,7 +490,7 @@ export default function PostEditorView({
     // snapshot before submitting so selected accounts never receive an earlier edit.
     const latest = payloadRef.current;
     const latestKey = JSON.stringify([latest.title.trim(), latest.content, latest.imageDirty ? latest.image : false, latest.imageMediaIds ?? null, latest.videoMediaId ?? null,
-      latest.publishMode, latest.publishMode === "schedule" ? latest.scheduledAt : "", [...latest.targetIds].sort().join(",")]);
+      latest.youtubeCategoryId ?? null, latest.publishMode, latest.publishMode === "schedule" ? latest.scheduledAt : "", [...latest.targetIds].sort().join(",")]);
     if (saved && latestKey !== savedPayload.current) saved = await save();
     if (!saved) {
       setSubmitError(t("Save the post before submitting it."));
@@ -570,7 +582,7 @@ export default function PostEditorView({
         if (!await save()) return;
         const latest = payloadRef.current;
         const latestKey = JSON.stringify([latest.title.trim(), latest.content, latest.imageDirty ? latest.image : false, latest.imageMediaIds ?? null, latest.videoMediaId ?? null,
-          latest.publishMode, latest.publishMode === "schedule" ? latest.scheduledAt : "", [...latest.targetIds].sort().join(",")]);
+          latest.youtubeCategoryId ?? null, latest.publishMode, latest.publishMode === "schedule" ? latest.scheduledAt : "", [...latest.targetIds].sort().join(",")]);
         if (latestKey !== savedPayload.current && !await save()) return;
       }
       if (!mediaBusyRef.current && editorMounted.current) onBack();
@@ -614,18 +626,43 @@ export default function PostEditorView({
   }
 
   const accountsById = useMemo(() => new Map(accounts.map((account) => [account.id, account])), [accounts]);
-  const targets: PostTarget[] = targetIds.map((integrationId) => post?.targets.find(target => target.integrationId === integrationId) ?? ({
-    integrationId,
-    platform: accountsById.get(integrationId)?.identifier || "",
-    accountName: accountsById.get(integrationId)?.name || integrationId,
-    status: "not_started" as const,
-    snapshotVersion: 0,
-    postizPostId: null,
-    auditId: null,
-    warning: null,
-    error: null,
-    submittedAt: null
-  }));
+  const failedEngineIds = useMemo(
+    () => new Set((engines ?? []).filter((engine) => !engine.ok).map((engine) => engine.id)),
+    [engines]
+  );
+  const targets: PostTarget[] = targetIds.map((integrationId) => {
+    const account = accountsById.get(integrationId);
+    const saved = post?.targets.find(target => target.integrationId === integrationId);
+    if (saved) {
+      return {
+        ...saved,
+        engineId: saved.engineId ?? account?.engineId,
+        engineType: saved.engineType ?? account?.engineType,
+        engineLabel: saved.engineLabel ?? account?.engineLabel,
+        requiresReminder: saved.requiresReminder ?? account?.requiresReminder
+      };
+    }
+    return {
+      integrationId,
+      engineId: account?.engineId,
+      engineType: account?.engineType,
+      engineLabel: account?.engineLabel,
+      platform: account?.platform ?? normalizeSocialPlatform(account?.identifier) ?? account?.identifier ?? "",
+      accountName: account?.name || integrationId,
+      requiresReminder: account?.requiresReminder,
+      status: "not_started" as const,
+      snapshotVersion: 0,
+      postizPostId: null,
+      auditId: null,
+      warning: null,
+      error: null,
+      submittedAt: null
+    };
+  });
+  const selectedEngineIds = useMemo(
+    () => [...new Set(targets.map((target) => target.engineId).filter((id): id is string => Boolean(id)))],
+    [targets]
+  );
 
   const trimmedContent = (editable ? content : post?.content ?? content).trim();
   const contentCharacters = Array.from(editable ? content : post?.content ?? content).length;
@@ -633,16 +670,20 @@ export default function PostEditorView({
   const currentVideoId = editable ? videoMediaId : post?.videoMediaId;
   const imageCount = currentImageIds === undefined ? Number(Boolean(editable ? image : post?.imageUrl)) : currentImageIds.length;
   const hasMedia = Boolean(imageCount || currentVideoId);
+  const hasYoutubeTarget = targets.some((target) => (normalizeSocialPlatform(target.platform) ?? target.platform) === "youtube");
+  const hasTiktokTarget = targets.some((target) => (normalizeSocialPlatform(target.platform) ?? target.platform) === "tiktok");
 
   /** Per-account blockers; each one only ever gates its own account. */
   function targetBlocker(target: PostTarget): string {
+    if (target.engineId && failedEngineIds.has(target.engineId)) return t("Publishing service temporarily unavailable.");
     if (scheduleError) return t(scheduleError);
-    const imageError = imageSelectionError(target.platform, imageCount, Boolean(currentVideoId));
+    const canonical = normalizeSocialPlatform(target.platform) ?? target.platform;
+    const imageError = imageSelectionError(canonical, imageCount, Boolean(currentVideoId));
     if (imageError) return t(imageError);
-    if (target.platform === "youtube") return t(youtubePostError(editable ? title : post?.title, editable ? content : post?.content ?? content, Boolean(editable ? videoMediaId : post?.videoMediaId)));
-    if (target.platform === "tiktok") return t(tiktokPostError(editable ? title : post?.title, editable ? content : post?.content ?? content, Boolean(editable ? videoMediaId : post?.videoMediaId)));
+    if (canonical === "youtube") return t(youtubePostError(editable ? title : post?.title, editable ? content : post?.content ?? content, Boolean(editable ? videoMediaId : post?.videoMediaId)));
+    if (canonical === "tiktok") return t(tiktokPostError(editable ? title : post?.title, editable ? content : post?.content ?? content, Boolean(editable ? videoMediaId : post?.videoMediaId)));
     if (!trimmedContent) return t("Add post text before submitting.");
-    const rule = platformRuleFor(target.platform);
+    const rule = platformRuleFor(canonical);
     if (rule?.requiresImage && !hasMedia) return t("This platform requires an image or MP4 video.");
     return "";
   }
@@ -768,16 +809,38 @@ export default function PostEditorView({
           <div>{t("The account list is unavailable. Submission is paused until accounts can be verified.")} <button type="button" className="text-button" onClick={onRefreshAccounts}>{t("Retry")}</button></div>
         </div>
       )}
+      {!accountsError && accountsPartialError && (
+        <div className="info-banner" role="status">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div>{t("Some publishing services are temporarily unavailable. Accounts on healthy services can still submit.")} <button type="button" className="text-button" onClick={onRefreshAccounts}>{t("Retry")}</button></div>
+        </div>
+      )}
 
       <div className="post-editor-columns">
         <div className="post-editor-column">
           <div className="post-composer-surface">
-            {targets.some(target => target.platform === "youtube" || target.platform === "tiktok") && (
+            {(hasYoutubeTarget || hasTiktokTarget) && (
               <label className="field-label" htmlFor="post-editor-video-title">
-                <span id="post-editor-video-title-label">{t(targets.some(target => target.platform === "tiktok") ? "TikTok video title" : "YouTube video title")}</span>
-                <input id="post-editor-video-title" value={title} maxLength={targets.some(target => target.platform === "tiktok") ? 90 : 200} disabled={controlsLocked} aria-labelledby="post-editor-video-title-label" aria-describedby="post-editor-video-note"
+                <span id="post-editor-video-title-label">{t(hasTiktokTarget ? "TikTok video title" : "YouTube video title")}</span>
+                <input id="post-editor-video-title" value={title} maxLength={hasTiktokTarget ? 90 : 200} disabled={controlsLocked} aria-labelledby="post-editor-video-title-label" aria-describedby="post-editor-video-note"
                   onChange={event => setTitle(event.target.value)} />
-                <small id="post-editor-video-note">{t(targets.some(target => target.platform === "tiktok") ? "TikTok posts use public Direct Post by default. Sandbox or unaudited TikTok apps may still force private visibility. A video title is optional and limited to 90 characters." : "YouTube videos are public by default when published. Saving a draft does not publish the video.")}</small>
+                <small id="post-editor-video-note">{t(hasTiktokTarget ? "TikTok posts use public Direct Post by default. Sandbox or unaudited TikTok apps may still force private visibility. A video title is optional and limited to 90 characters." : "YouTube videos are public by default when published. Saving a draft does not publish the video.")}</small>
+              </label>
+            )}
+            {targets.some(target => target.engineType === "buffer" && normalizeSocialPlatform(target.platform) === "youtube") && (
+              <label className="field-label" htmlFor="post-editor-youtube-category">
+                <span>{t("YouTube category")}</span>
+                <select
+                  id="post-editor-youtube-category"
+                  value={youtubeCategoryId ?? ""}
+                  disabled={controlsLocked}
+                  onChange={event => setYoutubeCategoryId(event.target.value || null)}
+                >
+                  <option value="">{t("Service default")}</option>
+                  {YOUTUBE_CATEGORIES.map((category) => (
+                    <option key={category.id} value={category.id}>{t(category.label)}</option>
+                  ))}
+                </select>
               </label>
             )}
             <label className="post-composer-sr-only" htmlFor="post-editor-content">{t("Post text")}</label>
@@ -809,6 +872,7 @@ export default function PostEditorView({
               title={t("Post image")}
               disabled={controlsLocked}
               allowUrlInput={false}
+              targetEngineIds={selectedEngineIds}
               onChange={nextImage => {
                 setImage(nextImage);
                 setImageMediaIds(undefined);
@@ -829,6 +893,7 @@ export default function PostEditorView({
             selectedIds={targetIds}
             disabled={controlsLocked}
             loading={accountsLoading}
+            failedEngineIds={failedEngineIds}
             onChange={setTargetIds}
             onOpenAccounts={() => { if (!editorTransitionRef.current && !deletionBlocked && !mediaBusyRef.current) onOpenAccounts(); }}
           />
@@ -864,7 +929,8 @@ export default function PostEditorView({
                 {targets.map((target) => {
                   const isSubmitting = submitting.includes(target.integrationId) || target.status === "submitting";
                   const blocker = targetBlocker(target);
-                  const meta = PLATFORM_META[target.platform as Platform];
+                  const canonical = normalizeSocialPlatform(target.platform);
+                  const meta = canonical ? PLATFORM_META[canonical as Platform] : undefined;
                   const canRetry = target.status === "not_started" || target.status === "failed" || target.status === "rejected";
                   return (
                     <li key={target.integrationId} className={`post-editor-target ${target.status}`}>
@@ -875,6 +941,9 @@ export default function PostEditorView({
                           <small className={`target-state ${target.status}`}>{t(target.status === "accepted" ? acceptedLabel : POST_TARGET_STATUS_LABEL[target.status])}</small>
                         </span>
                       </div>
+                      {target.requiresReminder && (
+                        <div className="post-editor-target-warning">{t("This account publishes via mobile app reminder rather than automatic posting.")}</div>
+                      )}
                       {target.status === "accepted" && (
                         <div className="post-editor-target-meta">
                           {target.postizPostId ? <span>{t(publishMode === "draft" ? "Postiz draft" : "Postiz post")}: <code>{target.postizPostId}</code></span> : <span>{t("Accepted without a tracking ID; check Postiz before resubmitting.")}</span>}

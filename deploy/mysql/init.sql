@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS social_publishes (
   asset_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   platform VARCHAR(32) NOT NULL,
   integration_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'postiz-default',
   account_name VARCHAR(255) NOT NULL,
   published_by CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   published_by_name VARCHAR(128) NOT NULL,
@@ -63,13 +64,25 @@ CREATE TABLE IF NOT EXISTS social_publishes (
 -- social_account_assignments and clears it; assignment rows are now authoritative.
 CREATE TABLE IF NOT EXISTS social_accounts (
   integration_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'postiz-default',
+  external_account_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
   provider VARCHAR(32) NOT NULL DEFAULT '',
+  platform VARCHAR(32) NOT NULL DEFAULT '',
+  raw_provider VARCHAR(64) NOT NULL DEFAULT '',
   account_name VARCHAR(255) NOT NULL DEFAULT '',
+  account_handle VARCHAR(255) NULL,
+  native_account_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  account_group_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  routing_enabled TINYINT(1) NOT NULL DEFAULT 1,
+  channel_type VARCHAR(32) NULL,
+  requires_reminder TINYINT(1) NOT NULL DEFAULT 0,
   owner_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   assigned_by_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   origin ENUM('connect','admin') NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  UNIQUE KEY social_accounts_engine_external (engine_id, external_account_id),
+  INDEX social_accounts_group (account_group_id),
   INDEX social_accounts_owner (owner_user_id),
   CONSTRAINT social_accounts_owner_fk FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT social_accounts_assigned_by_fk FOREIGN KEY (assigned_by_user_id) REFERENCES users(id) ON DELETE SET NULL
@@ -93,6 +106,7 @@ CREATE TABLE IF NOT EXISTS social_account_assignments (
 CREATE TABLE IF NOT EXISTS social_connect_attempts (
   state_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
   user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'postiz-default',
   provider VARCHAR(32) NOT NULL,
   snapshot_ids JSON NULL,
   return_view VARCHAR(20) DEFAULT 'accounts' COMMENT 'View to return to after authorization completes',
@@ -125,6 +139,7 @@ CREATE TABLE IF NOT EXISTS workspace_feishu_config (
 -- A Postiz id may belong to multiple submission audits, so its index is not unique.
 CREATE TABLE IF NOT EXISTS social_post_tracking (
   publish_audit_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'postiz-default',
   postiz_post_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   state ENUM('DRAFT','QUEUE','PUBLISHED','ERROR') NOT NULL DEFAULT 'DRAFT',
   review_status ENUM('unknown','pending','rejected') NOT NULL DEFAULT 'unknown',
@@ -138,12 +153,14 @@ CREATE TABLE IF NOT EXISTS social_post_tracking (
   last_checked_at DATETIME(3) NULL,
   check_attempts INT UNSIGNED NOT NULL DEFAULT 0,
   last_error VARCHAR(512) NULL,
+  last_error_kind ENUM('none','polling','publish') NOT NULL DEFAULT 'none',
   notify_published TINYINT(1) NOT NULL DEFAULT 0,
   notify_rejected TINYINT(1) NOT NULL DEFAULT 0,
   notify_publish_failed TINYINT(1) NOT NULL DEFAULT 0,
   config_version INT UNSIGNED NOT NULL,
   INDEX social_tracking_postiz (postiz_post_id),
   INDEX social_tracking_due (notify_published, confirmed_at, next_check_at),
+  INDEX social_tracking_engine_due (engine_id, confirmed_at, next_check_at),
   CONSTRAINT social_tracking_audit_fk FOREIGN KEY (publish_audit_id) REFERENCES social_publishes(id)
 ) ENGINE=InnoDB;
 
@@ -161,9 +178,10 @@ CREATE TABLE IF NOT EXISTS social_notification_outbox (
   last_error VARCHAR(512) NULL,
   config_version INT UNSIGNED NOT NULL,
   payload JSON NOT NULL,
+  failure_engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
   failure_postiz_post_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
   UNIQUE KEY social_notification_event (publish_audit_id, event_type),
-  UNIQUE KEY social_notification_failure_post (failure_postiz_post_id),
+  UNIQUE KEY social_notification_failure_post (failure_engine_id, failure_postiz_post_id),
   INDEX social_notification_due (status, next_attempt_at),
   INDEX social_notification_lease (status, lease_expires_at),
   CONSTRAINT social_notification_audit_fk FOREIGN KEY (publish_audit_id) REFERENCES social_publishes(id)
@@ -245,6 +263,7 @@ CREATE TABLE IF NOT EXISTS posts (
   image_height INT UNSIGNED NULL,
   image_media_ids JSON NULL,
   video_media_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+  youtube_category_id VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NULL,
   publish_mode ENUM('draft','schedule','now') NOT NULL DEFAULT 'draft',
   scheduled_at DATETIME(3) NULL,
   version INT UNSIGNED NOT NULL DEFAULT 1,
@@ -261,6 +280,7 @@ CREATE TABLE IF NOT EXISTS post_targets (
   id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
   post_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   integration_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'postiz-default',
   platform VARCHAR(32) NOT NULL DEFAULT '',
   account_name VARCHAR(255) NOT NULL DEFAULT '',
   status ENUM('not_started','submitting','accepted','failed','pending_unknown') NOT NULL DEFAULT 'not_started',
@@ -286,6 +306,7 @@ CREATE TABLE IF NOT EXISTS draft_submissions (
   source_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   project_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   integration_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'postiz-default',
   attempt_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
   request_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   fingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -311,8 +332,25 @@ CREATE TABLE IF NOT EXISTS draft_submissions (
   CONSTRAINT draft_submission_owner_fk FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- Per-engine uploaded media receipts; original media stays hosted on the publishing engines.
+CREATE TABLE IF NOT EXISTS media_engine_uploads (
+  media_kind ENUM('image','video') NOT NULL,
+  media_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  engine_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  owner_user_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  external_media_id VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  external_url VARCHAR(4096) NOT NULL,
+  expires_at DATETIME(3) NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (media_kind, media_id, engine_id),
+  INDEX media_engine_uploads_owner (owner_user_id, media_kind, media_id),
+  CONSTRAINT media_engine_uploads_owner_fk FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 -- The app only reads/writes its own database; schema changes run separately as admin.
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'polaris_app'@'%';
+GRANT SELECT, INSERT, UPDATE ON polaris_content_studio.media_engine_uploads TO 'polaris_app'@'%';
 GRANT SELECT, INSERT, UPDATE ON polaris_content_studio.video_processing_jobs TO 'polaris_app'@'%';
 GRANT SELECT, INSERT, UPDATE ON polaris_content_studio.draft_submissions TO 'polaris_app'@'%';
 GRANT SELECT, INSERT ON polaris_content_studio.video_uploads TO 'polaris_app'@'%';

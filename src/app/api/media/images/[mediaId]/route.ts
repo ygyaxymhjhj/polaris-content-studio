@@ -4,7 +4,7 @@ import { databaseConfigured } from "@/lib/project-db";
 import { getImageUploads } from "@/lib/image-uploads";
 import { isImageMediaId } from "@/lib/image-types";
 import { postImageBuffer } from "@/lib/post-media";
-import { getTrustedPostizMediaUrl } from "@/lib/postiz";
+import { resolvePreviewUrlForMedia } from "@/lib/media-engine-uploads";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,7 +26,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ med
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"
       } });
     }
-    const url = getTrustedPostizMediaUrl(image.postizPath);
+    const url = await resolvePreviewUrlForMedia(auth.user.id, "image", image.id, { postizPath: image.postizPath });
     if (request.nextUrl.searchParams.get("download") === "1") {
       const upstream = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15000), cache: "no-store" });
       if (!upstream.ok || !upstream.body) return failure(503);

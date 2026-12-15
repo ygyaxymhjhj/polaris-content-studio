@@ -123,7 +123,8 @@ export function uploadVideo(
   file: File,
   signal: AbortSignal,
   onProgress: (percent: number) => void,
-  onProcessing?: (phase: VideoProcessingPhase) => void
+  onProcessing?: (phase: VideoProcessingPhase) => void,
+  engineIds?: string[]
 ): Promise<VideoAttachment> {
   validateVideoUpload(file);
   return new Promise((resolve, reject) => {
@@ -152,6 +153,10 @@ export function uploadVideo(
     request.setRequestHeader("Content-Type", "video/mp4");
     request.setRequestHeader("X-Upload-Request-Id", createClientId());
     request.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+    const normalizedEngineIds = [...new Set((engineIds ?? []).filter(Boolean))];
+    if (normalizedEngineIds.length) {
+      request.setRequestHeader("X-Target-Engine-Ids", normalizedEngineIds.join(","));
+    }
     request.upload.onprogress = event => {
       if (!settled && event.lengthComputable) onProgress(Math.min(100, Math.round(event.loaded / event.total * 100)));
     };

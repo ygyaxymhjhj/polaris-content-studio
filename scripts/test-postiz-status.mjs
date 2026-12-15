@@ -1,24 +1,15 @@
 // Isolated Postiz contract regression: synthetic configuration, mocked fetch, no live requests.
 // node scripts/test-postiz-status.mjs
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { after, beforeEach, test } from "node:test";
-import typescript from "typescript";
 
-const nativeRequire = createRequire(import.meta.url);
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
+
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 function loadModule(relativePath, dependencies = {}) {
-  const sourcePath = new URL(relativePath, import.meta.url);
-  const { outputText } = typescript.transpileModule(readFileSync(sourcePath, "utf8"), {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 }
-  });
-  const compiledModule = { exports: {} };
-  new Function("require", "module", "exports", outputText)(
-    dependency => dependencies[dependency] ?? (["./image-types", "@/lib/image-types"].includes(dependency) ? loadModule("../src/lib/image-types.ts") : nativeRequire(dependency)),
-    compiledModule,
-    compiledModule.exports
-  );
-  return compiledModule.exports;
+  return loadTsModule(relativePath, dependencies, scriptsDir);
 }
 
 // Keep only the environment object reference; never inspect inherited credentials.

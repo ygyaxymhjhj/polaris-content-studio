@@ -6,9 +6,9 @@ import { isSameOrigin } from "@/lib/same-origin";
 import { createManualPost, listManualPosts, PostMediaValidationError, PostScheduleValidationError, sweepStaleSubmissions, type PostAccountSnapshot } from "@/lib/posts";
 import { validatePostImage } from "@/lib/post-media";
 import { areImageMediaIds } from "@/lib/image-types";
-import { isAccountAssignedTo, listSocialAccounts } from "@/lib/social-accounts";
+import { findDuplicateTargetConflict, isAccountAssignedTo, listSocialAccounts, type SocialAccountRecord } from "@/lib/social-accounts";
 import { readBoundedJson } from "@/lib/request-body";
-import { MAX_POST_TARGETS, POST_CONTENT_MAX_LENGTH, POST_PUBLISH_MODES, POST_TITLE_MAX_LENGTH } from "@/lib/post-types";
+import { isValidYoutubeCategoryId, MAX_POST_TARGETS, POST_CONTENT_MAX_LENGTH, POST_PUBLISH_MODES, POST_TITLE_MAX_LENGTH } from "@/lib/post-types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,6 +27,7 @@ const createSchema = z.object({
   videoMediaId: z.string().uuid().nullable().optional(),
   imageMediaIds: z.custom<string[]>(areImageMediaIds).optional(),
   imageName: z.string().max(POST_TITLE_MAX_LENGTH).optional(),
+  youtubeCategoryId: z.string().refine(value => isValidYoutubeCategoryId(value)).nullable().optional(),
   publishMode: z.enum(POST_PUBLISH_MODES).optional(),
   scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
   integrationIds: z.array(z.string().regex(integrationIdPattern)).max(MAX_POST_TARGETS).optional()
@@ -44,17 +45,25 @@ async function resolveTargets(
 ): Promise<{ ok: true; targets: PostAccountSnapshot[] } | { ok: false; message: string }> {
   if (!integrationIds?.length) return { ok: true, targets: [] };
   const records = await listSocialAccounts();
+  const selectedRecords: SocialAccountRecord[] = [];
   const targets: PostAccountSnapshot[] = [];
   for (const integrationId of [...new Set(integrationIds)]) {
     const record = records.get(integrationId);
     if (!record) return { ok: false, message: "That social account is not in the local registry yet. Refresh the account list and try again." };
-    // Members may only target accounts assigned to them; administrators keep full access, matching
-    // the publish route. An account may be assigned to several members.
-    if (!isAdmin && !isAccountAssignedTo(record, userId)) {
+    // Members may only target active accounts assigned to them; administrators keep full access.
+    if (!isAdmin && (record.routingEnabled === false || !isAccountAssignedTo(record, userId))) {
       return { ok: false, message: "One of the selected accounts is not assigned to you. Ask an administrator to assign it." };
     }
-    targets.push({ integrationId, platform: record.provider || "", accountName: record.accountName || integrationId });
+    selectedRecords.push(record);
+    targets.push({
+      integrationId,
+      ...(record.engineId ? { engineId: record.engineId } : {}),
+      platform: record.platform || record.provider || "",
+      accountName: record.accountName || integrationId
+    });
   }
+  const duplicateError = findDuplicateTargetConflict(selectedRecords);
+  if (duplicateError) return { ok: false, message: duplicateError };
   return { ok: true, targets };
 }
 
@@ -131,6 +140,7 @@ export async function POST(request: NextRequest) {
     const targets = await resolveTargets(auth.user.id, auth.user.role === "admin", parsed.data.integrationIds);
     if (!targets.ok) return failure(targets.message, 400, "INVALID_TARGET");
     const post = await createManualPost(auth.user.id, { title, content, image, imageMediaIds: parsed.data.imageMediaIds, videoMediaId: parsed.data.videoMediaId,
+      youtubeCategoryId: parsed.data.youtubeCategoryId,
       publishMode: parsed.data.publishMode, scheduledAt: parsed.data.scheduledAt, targets: targets.targets });
     return json({ post }, 201);
   } catch (error) {

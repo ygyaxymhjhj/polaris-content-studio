@@ -1,19 +1,13 @@
 // Real route/library with synthetic Postiz and transactional fake MySQL; no real OAuth or database.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
-import typescript from "typescript";
+import { loadTsModule } from "./_ts-loader.mjs";
 
 const nativeRequire = createRequire(import.meta.url);
 const { NextRequest, NextResponse } = nativeRequire("next/server");
 function loadModule(path, mocks = {}) {
-  const { outputText } = typescript.transpileModule(readFileSync(path, "utf8"), {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true }
-  });
-  const compiled = { exports: {} };
-  new Function("require", "module", "exports", outputText)(name => mocks[name] ?? nativeRequire(name), compiled, compiled.exports);
-  return compiled.exports;
+  return loadTsModule(path, mocks);
 }
 
 function createTransactionalDatabase() {
@@ -41,9 +35,12 @@ function createTransactionalDatabase() {
       state.events.push(statement);
       if (state.failure && statement.includes(state.failure)) throw new Error("Synthetic database failure");
       if (statement.startsWith("INSERT INTO social_connect_attempts")) {
-        const [stateHash, userId, provider, snapshotIds, returnView, expiresAt] = parameters;
+        const hasEngine = statement.includes("engine_id");
+        const [stateHash, userId, engineId, provider, snapshotIds, returnView, expiresAt] = hasEngine
+          ? parameters
+          : [parameters[0], parameters[1], "postiz-default", parameters[2], parameters[3], parameters[4], parameters[5]];
         state.attempts.set(stateHash, {
-          state_hash: stateHash, user_id: userId, provider, snapshot_ids: snapshotIds,
+          state_hash: stateHash, user_id: userId, engine_id: engineId, provider, snapshot_ids: snapshotIds,
           return_view: returnView, expires_at: expiresAt, consumed_at: null
         });
         return [{ affectedRows: 1 }];
@@ -60,7 +57,10 @@ function createTransactionalDatabase() {
         return [{ affectedRows: 1 }];
       }
       if (statement.startsWith("INSERT INTO social_accounts")) {
-        const [integrationId, provider, accountName] = parameters;
+        const hasEngine = statement.includes("engine_id");
+        const integrationId = parameters[0];
+        const provider = hasEngine ? parameters[3] : parameters[1];
+        const accountName = hasEngine ? parameters[6] : parameters[2];
         const existing = state.accounts.get(integrationId);
         if (!existing) state.accounts.set(integrationId, { integration_id: integrationId, provider, account_name: accountName, origin: null });
         else { existing.provider = provider; existing.account_name = accountName; }

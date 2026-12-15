@@ -4,13 +4,15 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ExternalLink, Loader2, X as CloseIcon } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
 import { AUTHORIZATION_POPUP_STORAGE_KEY, CONNECTION_MESSAGES, parseConnectionOutcome } from "@/lib/social-connect-result";
-import { SOCIAL_PLATFORMS, SOCIAL_PLATFORM_META, type SocialPlatform, type SocialAccount } from "@/lib/types";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
+import { SOCIAL_PLATFORMS, SOCIAL_PLATFORM_META, type EngineHealth, type SocialPlatform, type SocialAccount } from "@/lib/types";
 
 type Props = {
   open: boolean;
   onClose: () => void;
   configured: boolean;
   oauthConfigured: boolean;
+  engines?: EngineHealth[];
   loading: boolean;
   uiUrl: string;
   accounts: SocialAccount[];
@@ -22,9 +24,18 @@ type Props = {
   currentView?: string;
 };
 
-export default function ConnectAccountsDialog({ open, onClose, configured, oauthConfigured, loading, uiUrl, accounts, error, onRefresh, canUsePostizUi = false, currentView = "workspace" }: Props) {
+export default function ConnectAccountsDialog({ open, onClose, configured, oauthConfigured, engines, loading, uiUrl, accounts, error, onRefresh, canUsePostizUi = false, currentView = "workspace" }: Props) {
   const translate = useTranslation();
   const [provider, setProvider] = useState<SocialPlatform>("x");
+  const oauthEngines = (engines ?? []).filter((engine) => engine.supportsDirectOAuth);
+  const consoleOnlyEngines = (engines ?? []).filter((engine) => !engine.supportsDirectOAuth);
+  const [selectedEngineId, setSelectedEngineId] = useState<string>("");
+  const effectiveEngineId = oauthEngines.some((engine) => engine.id === selectedEngineId)
+    ? selectedEngineId
+    : (oauthEngines[0]?.id || "");
+  const effectiveOAuthReady = oauthEngines.length
+    ? Boolean(oauthEngines.find((engine) => engine.id === effectiveEngineId)?.oauthConfigured)
+    : oauthConfigured;
   const [creatingLink, setCreatingLink] = useState(false);
   const [authorizing, setAuthorizing] = useState(false);
   const [connectionError, setConnectionError] = useState("");
@@ -98,7 +109,13 @@ export default function ConnectAccountsDialog({ open, onClose, configured, oauth
     setCreatingLink(true);
     try {
       const response = await fetch("/api/social/connect", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider, returnView: currentView })
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider,
+          ...(effectiveEngineId ? { engineId: effectiveEngineId } : {}),
+          returnView: currentView
+        })
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Could not reach Postiz to start authorisation. Please try again.");
@@ -140,13 +157,30 @@ export default function ConnectAccountsDialog({ open, onClose, configured, oauth
 
         <div className="dialog-body connect-add-body">
           <p id="connect-account-description" className="connection-description">{translate("Choose a platform to connect.")}</p>
+          {oauthEngines.length > 1 && (
+            <label className="field-label" htmlFor="connect-engine-select" style={{ marginBottom: 10 }}>
+              <span>{translate("Target publishing console")}</span>
+              <select
+                id="connect-engine-select"
+                value={effectiveEngineId}
+                disabled={creatingLink || authorizing}
+                onChange={(event) => { setSelectedEngineId(event.target.value); setConnectionError(""); }}
+              >
+                {oauthEngines.map((engine) => (
+                  <option key={engine.id} value={engine.id}>{engine.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
           <fieldset className="connection-platforms" disabled={creatingLink || authorizing}>
             <legend>{translate("Select a platform")}</legend>
             <div className="provider-grid connection-provider-grid">
               {SOCIAL_PLATFORMS.map((platform) => {
                 const metadata = SOCIAL_PLATFORM_META[platform];
-                const connectionProvider = platform === "linkedin" ? "linkedin-page" : platform;
-                const count = accounts.filter(account => account.identifier.toLowerCase() === connectionProvider).length;
+                const count = accounts.filter(account => {
+                  const canonical = account.platform ?? normalizeSocialPlatform(account.identifier);
+                  return canonical === platform;
+                }).length;
                 return (
                   <label key={platform} className={`provider-tile connection-provider ${provider === platform ? "selected" : ""}`}>
                     <input type="radio" name="connection-platform" value={platform} checked={provider === platform} onChange={() => { setProvider(platform); setConnectionError(""); }} />
@@ -159,7 +193,23 @@ export default function ConnectAccountsDialog({ open, onClose, configured, oauth
               })}
             </div>
           </fieldset>
-          {!loading && !oauthConfigured && <div className="info-banner" role="status"><AlertTriangle size={18} /><div>{translate(configured
+          {consoleOnlyEngines.length > 0 && (
+            <div className="info-banner" role="status">
+              <div>
+                {translate("Connect channels directly in the external console, then refresh accounts here to assign them.")}
+                {canUsePostizUi && consoleOnlyEngines.some((engine) => Boolean(engine.uiUrl)) && (
+                  <span style={{ display: "inline-flex", gap: 8, marginLeft: 8 }}>
+                    {consoleOnlyEngines.filter((engine) => Boolean(engine.uiUrl)).map((engine) => (
+                      <a key={engine.id} className="text-button" href={engine.uiUrl!} target="_blank" rel="noopener noreferrer">
+                        {engine.label} <ExternalLink size={12} />
+                      </a>
+                    ))}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+          {!loading && !effectiveOAuthReady && <div className="info-banner" role="status"><AlertTriangle size={18} /><div>{translate(configured
             ? "Direct authorisation requires POSTIZ_JWT_SECRET to match the Postiz server's JWT_SECRET."
             : "Postiz is not configured on the server. Set POSTIZ_API_URL and POSTIZ_API_KEY.")}</div></div>}
           {notice && <p className="connection-notice" role="status">{translate(notice)}</p>}
@@ -168,11 +218,11 @@ export default function ConnectAccountsDialog({ open, onClose, configured, oauth
 
         <div className="dialog-footer">
           {canUsePostizUi && (
-            <button type="button" className="secondary-button" onClick={() => window.open(uiUrl, "_blank", "noopener,noreferrer")} disabled={!uiUrl}>
+            <button type="button" className="secondary-button" onClick={() => window.open(oauthEngines.find((engine) => engine.id === effectiveEngineId)?.uiUrl || uiUrl, "_blank", "noopener,noreferrer")} disabled={!(oauthEngines.find((engine) => engine.id === effectiveEngineId)?.uiUrl || uiUrl)}>
               <ExternalLink size={14} /> {translate("Open Postiz instead")}
             </button>
           )}
-          <button type="button" className="primary-button" onClick={() => void startAuthorization()} disabled={!oauthConfigured || creatingLink || authorizing}>
+          <button type="button" className="primary-button" onClick={() => void startAuthorization()} disabled={!effectiveOAuthReady || creatingLink || authorizing}>
             {creatingLink ? <Loader2 size={15} className="spin" /> : <ArrowUpRight size={15} />}
             {translate(creatingLink ? "Preparing authorisation..." : authorizing ? "Waiting for authorisation..." : "Continue to authorisation")}
           </button>

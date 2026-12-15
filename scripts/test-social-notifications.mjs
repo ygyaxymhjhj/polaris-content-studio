@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import typescript from "typescript";
+import { loadTsModule } from "./_ts-loader.mjs";
 
 const nativeRequire = createRequire(import.meta.url);
 const utc = date => new Date(date).toISOString().slice(0, 23).replace("T", " ");
@@ -47,6 +48,21 @@ test("Postiz failures notify once, safely report the reason, and still allow lat
   await service.processSocialNotifications();
   assert.match(state.messages[1].text, /内容已发布[\s\S]*https:\/\/social\.example\.test\/1/);
   assert.ok(row.confirmed_at);
+});
+
+test("identical failed post IDs notify once per engine across duplicate audits", async () => {
+  const { service, state } = setup();
+  state.config.notifyDrafts = false;
+  state.config.notifyPublishFailed = true;
+  state.details.set(submission.postizPostId, { id: submission.postizPostId, state: "ERROR" });
+  for (const engineId of [undefined, "postiz-default", "postiz-secondary", "postiz-secondary"]) {
+    await service.recordSocialSubmission({ ...submission, engineId });
+  }
+  await service.processSocialNotifications();
+  const failures = [...state.outbox.values()];
+  assert.deepEqual(failures.map(row => row.failure_engine_id).sort(), ["postiz-default", "postiz-secondary"]);
+  assert.ok(failures.every(row => row.failure_postiz_post_id === submission.postizPostId));
+  assert.equal(state.messages.length, 2);
 });
 
 test("failure preference applies only to new submissions; missing reasons still notify", async () => {
@@ -158,27 +174,33 @@ function setup() {
         }
         if (statement.includes("RELEASE_LOCK")) { if (state.lock === owner) state.lock = null; return [[{ released: 1 }]]; }
         if (statement.startsWith("INSERT INTO social_publishes")) {
-          const [auditId, projectId, assetId, platform, integrationId, accountName, applicantId, applicantName, summary, postId, status, error, createdAt] = parameters;
-          state.audits.set(auditId, { id: auditId, project_id: projectId, asset_id: assetId, platform, integration_id: integrationId,
+          const values = [...parameters];
+          const engineId = statement.includes("engine_id") ? values.splice(5, 1)[0] : "postiz-default";
+          const [auditId, projectId, assetId, platform, integrationId, accountName, applicantId, applicantName, summary, postId, status, error, scheduledAt, createdAt] = values;
+          state.audits.set(auditId, { id: auditId, audit_engine_id: engineId, scheduled_at: scheduledAt, project_id: projectId, asset_id: assetId, platform, integration_id: integrationId,
             account_name: accountName, published_by: applicantId, published_by_name: applicantName, content_preview: summary,
             postiz_post_id: postId, status, error, created_at: createdAt });
           return [{ affectedRows: 1 }];
         }
         if (statement.startsWith("INSERT INTO social_post_tracking")) {
-          const [auditId, postId, submittedAt, nextCheckAt, notifyPublished, version, notifyRejected, notifyPublishFailed] = parameters;
-          state.tracking.set(auditId, { publish_audit_id: auditId, postiz_post_id: postId, submitted_at: submittedAt,
+          const values = [...parameters];
+          const engineId = statement.includes("engine_id") ? values.splice(1, 1)[0] : "postiz-default";
+          const [auditId, postId, submittedAt, nextCheckAt, notifyPublished, version, notifyRejected, notifyPublishFailed] = values;
+          state.tracking.set(auditId, { publish_audit_id: auditId, engine_id: engineId, postiz_post_id: postId, submitted_at: submittedAt,
             next_check_at: nextCheckAt, notify_published: notifyPublished, config_version: version, notify_rejected: notifyRejected,
             notify_publish_failed: notifyPublishFailed,
             review_status: "pending", save_action: null, rejected_detected_at: null, state: "DRAFT", check_attempts: 0, confirmed_at: null });
           return [{ affectedRows: 1 }];
         }
         if (statement.startsWith("INSERT INTO social_notification_outbox")) {
-          const [notificationId, auditId, eventType, eventTime, nextAttemptAt, version, payload, failurePostId] = parameters;
+          const [notificationId, auditId, eventType, eventTime, nextAttemptAt, version, payload] = parameters;
+          const failureEngineId = statement.includes("failure_engine_id") ? parameters[7] : null;
+          const failurePostId = statement.includes("failure_postiz_post_id") ? parameters.at(-1) : null;
           const existing = [...state.outbox.values()].find(row => (row.publish_audit_id === auditId && row.event_type === eventType) ||
-            (failurePostId !== null && row.failure_postiz_post_id === failurePostId));
+            (failureEngineId != null && failurePostId != null && row.failure_engine_id === failureEngineId && row.failure_postiz_post_id === failurePostId));
           if (existing) return [{ affectedRows: 0 }];
           state.outbox.set(notificationId, { id: notificationId, publish_audit_id: auditId, event_type: eventType, event_time: eventTime,
-            next_attempt_at: nextAttemptAt, config_version: version, payload: JSON.parse(payload), failure_postiz_post_id: failurePostId,
+            next_attempt_at: nextAttemptAt, config_version: version, payload: JSON.parse(payload), failure_engine_id: failureEngineId, failure_postiz_post_id: failurePostId,
             status: "pending", attempts: 0 });
           return [{ affectedRows: 1 }];
         }
@@ -316,6 +338,13 @@ function setup() {
           (new Date(post.publishDate) >= range.startDate && new Date(post.publishDate) <= range.endDate)));
       }
     },
+    "@/lib/publishing-engines/registry": {
+      getPublishingEngine: id => id === "postiz-secondary" ? {
+        type: "postiz", label: "Secondary Postiz", getUiUrl: () => null,
+        fetchPostDetails: async () => ({ details: state.details })
+      } : null
+    },
+    "@/lib/publishing-engines/types": loadTsModule("src/lib/publishing-engines/types.ts"),
     "node:timers/promises": { setTimeout: async delay => { state.spacing.push(delay); } }
   };
   const { outputText } = typescript.transpileModule(readFileSync("src/lib/social-notifications.ts", "utf8"), {

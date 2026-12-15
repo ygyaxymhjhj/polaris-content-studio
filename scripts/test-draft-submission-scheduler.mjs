@@ -109,10 +109,6 @@ test("production starts independently from notifications and developer opt-in is
 });
 
 test("an AI enqueue reads its committed result without requesting a second pooled connection", async () => {
-  const source = readFileSync(new URL("../src/lib/draft-submissions.ts", import.meta.url), "utf8");
-  const compiled = typescript.transpileModule(source, {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 }
-  }).outputText;
   let checkedOut = false;
   let inserted;
   const execute = async (statement, parameters = []) => {
@@ -139,8 +135,9 @@ test("an AI enqueue reads its committed result without requesting a second poole
       return { execute, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() { checkedOut = false; } };
     }
   };
-  const { createRequire } = await import("node:module");
-  const nativeRequire = createRequire(import.meta.url);
+  const { dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { loadTsModule } = await import("./_ts-loader.mjs");
   const dependencies = {
     "@/lib/project-db": { database: () => pool },
     "@/lib/auth": { ownerHashFor: () => "owner-hash" },
@@ -156,9 +153,8 @@ test("an AI enqueue reads its committed result without requesting a second poole
     "@/lib/image-uploads": { getImageUploads: async () => [] },
     "@/lib/video-uploads": { getVideoUpload: async () => { throw new Error("Legacy image tasks must not query video uploads"); } }
   };
-  const compiledModule = { exports: {} };
-  new Function("require", "module", "exports", compiled)(specifier => dependencies[specifier] ?? nativeRequire(specifier), compiledModule, compiledModule.exports);
-  const result = await compiledModule.exports.enqueueAssetSubmission({
+  const draftSubmissions = loadTsModule("../src/lib/draft-submissions.ts", dependencies, dirname(fileURLToPath(import.meta.url)));
+  const result = await draftSubmissions.enqueueAssetSubmission({
     userId: "owner", isAdmin: false, assetId: "asset", integrationId: "account", content: "News update",
     requestId: "11111111-1111-4111-8111-111111111111"
   });

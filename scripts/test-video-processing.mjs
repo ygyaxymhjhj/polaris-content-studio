@@ -22,16 +22,13 @@ const ffprobePath = process.env.FFPROBE_PATH || "/opt/homebrew/bin/ffprobe";
 process.env = { TMPDIR: "/tmp", FFMPEG_PATH: ffmpegPath, FFPROBE_PATH: ffprobePath };
 globalThis.fetch = async () => { throw new Error("Live network access is forbidden in isolated video processing tests."); };
 after(async () => { process.env = originalEnvironment; globalThis.fetch = originalFetch; await rm(temporaryRoot, { recursive: true, force: true }); });
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
+
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 function loadModule(relativePath, dependencies = {}) {
-  const source = readFileSync(new URL(relativePath, import.meta.url), "utf8");
-  const { outputText } = typescript.transpileModule(source, {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true }
-  });
-  const compiled = { exports: {} };
-  new Function("require", "module", "exports", outputText)(
-    dependency => dependencies[dependency] ?? nativeRequire(dependency), compiled, compiled.exports
-  );
-  return compiled.exports;
+  return loadTsModule(relativePath, dependencies, scriptsDir);
 }
 
 const videoTypes = loadModule("../src/lib/video-types.ts");
@@ -70,14 +67,14 @@ function createHarness() {
     const release = () => { if (!released) { released = true; harness.activeConnections--; } };
     const connection = {
       release,
-      destroy() { if (snapshot) { harness.jobs = snapshot.jobs; harness.receipts = snapshot.receipts; snapshot = null; } harness.lockHeld = false; release(); },
+      destroy() { if (snapshot) { Object.assign(harness, snapshot); snapshot = null; } harness.lockHeld = false; release(); },
       async query(options) {
         assert.equal(released, false, "destroyed connections cannot execute late SQL");
         assert.equal(options.timeout, 5_000);
         assert.equal(options.sql, "START TRANSACTION", "only transaction startup needs the text protocol");
         harness.queries.push({ statement: options.sql, parameters: [], transaction: Boolean(snapshot), protocol: "query" });
         assert.equal(snapshot, null);
-        snapshot = structuredClone({ jobs: harness.jobs, receipts: harness.receipts });
+        snapshot = structuredClone({ jobs: harness.jobs, receipts: harness.receipts, engineReceipts: harness.engineReceipts });
         return [{}];
       },
       async execute(query, parameters = []) {
@@ -94,7 +91,7 @@ function createHarness() {
           if (harness.unknownCommit) { harness.unknownCommit = false; throw new Error("synthetic secret /private/unknown-commit"); }
           return [{}];
         }
-        if (normalized === "ROLLBACK") { if (snapshot) { harness.jobs = snapshot.jobs; harness.receipts = snapshot.receipts; snapshot = null; } return [{}]; }
+        if (normalized === "ROLLBACK") { if (snapshot) { Object.assign(harness, snapshot); snapshot = null; } return [{}]; }
         if (normalized.includes("GET_LOCK")) { assert.equal(harness.lockHeld, false); harness.lockHeld = true; return [[{ acquired: 1 }]]; }
         if (normalized.includes("RELEASE_LOCK")) { harness.lockHeld = false; return [[{ released: 1 }]]; }
         if (normalized.startsWith("SELECT id FROM users")) return [harness.disabled ? [] : [{ id: parameters[0] }]];
@@ -105,6 +102,13 @@ function createHarness() {
         }
         if (normalized.includes("FROM video_uploads")) return [structuredClone(harness.receipts.filter(receipt => receipt.ownerUserId === parameters[0]
           && (normalized.includes("request_id = ?") ? receipt.requestId === parameters[1] : receipt.id === parameters[1])))];
+        if (normalized.startsWith("INSERT INTO media_engine_uploads")) {
+          assert.ok(snapshot, "engine receipt must share the job transaction");
+          const [kind, mediaId, engineId, owner, externalId] = parameters;
+          if (engineId === harness.failEngine) throw new Error("synthetic receipt failure");
+          harness.engineReceipts.push({ kind, mediaId, engineId, owner, externalId });
+          return [{ affectedRows: 1 }];
+        }
         if (normalized.startsWith("INSERT INTO video_uploads")) {
           assert.ok(snapshot, "ready receipt and job success must share a transaction");
           const [id, ownerUserId, requestId, checksum, postizMediaId, postizPath, name, bytes, width, height, durationSeconds] = parameters;
@@ -186,7 +190,21 @@ function createHarness() {
     harness.uploads.push({ filePath, bytes: await readFile(filePath) });
     return { id: "upstream-id", path: "https://media.example.test/video.mp4" };
   };
+  harness.engineReceipts = [];
+  harness.engines = ["postiz-default", "buffer-default"].map(id => ({
+    id, getTrustedMediaUrl: url => url,
+    async uploadVideoFile(path, signal) {
+      const upload = await harness.upload(path, signal);
+      return { externalMediaId: id, externalUrl: upload.path };
+    }
+  }));
+  const registry = {
+    getPublishingEngine: id => harness.engines.find(engine => engine.id === id) ?? null,
+    getDefaultMediaEngine: () => harness.engines[0] ?? null,
+    listConfiguredEngines: () => harness.engines
+  };
   const processingDependencies = {
+    "./publishing-engines/registry": registry,
     "./video-types": videoTypes, "./video-validation": validation, "./video-uploads": harness.storage,
     "./video-transcoding": { prepareCompatibleVideo: (...parameters) => harness.normalize(...parameters) },
     "./postiz": { uploadVideoFileToPostiz: (...parameters) => harness.upload(...parameters) }
@@ -194,6 +212,7 @@ function createHarness() {
   harness.reload = () => { delete globalThis.polarisVideoProcessing; harness.processing = loadModule("../src/lib/video-processing.ts", processingDependencies); };
   harness.reload();
   harness.dependencies = {
+    "@/lib/publishing-engines/registry": registry,
     "next/server": { NextRequest, NextResponse, after: callback => { harness.afterCallbacks.push(callback); } },
     "@/lib/auth": { currentUser: async () => harness.user ? { user: harness.user } : null,
       unauthorized: () => NextResponse.json({ error: "Unauthorized" }, { status: 401 }) },
@@ -222,6 +241,45 @@ const uploadRequest = (requestId = randomUUID(), body = Buffer.from([1, 2, 3])) 
   method: "POST", duplex: "half", body,
   headers: { origin: "https://polaris.test", "content-type": "video/mp4", "x-file-name": "video.mp4", "x-upload-request-id": requestId }
 });
+test("video targets are durable and write failures prevent admission", async () => {
+  const harness = createHarness();
+  const input = await harness.receive();
+  await rm(input.directory, { recursive: true });
+  await assert.rejects(harness.processing.registerVideoProcessingJob({ ...input, targetEngineIds: ["buffer-default"] }, AbortSignal.timeout(5000)));
+  assert.equal(harness.jobs.length, 0);
+  const queued = await harness.enqueue();
+  assert.equal(await readFile(queued.input.targetsPath, "utf8"), "[]");
+});
+
+test("missing, corrupt or partially unknown video targets never fall back", async () => {
+  for (const data of [null, "{", "{}", '[null]', '["postiz-default","bad!"]', '["postiz-default","missing"]', '["missing"]']) {
+    const harness = createHarness();
+    const { input } = await harness.enqueue();
+    if (data === null) await rm(input.targetsPath, { force: true });
+    else await writeFile(input.targetsPath, data);
+    await harness.processing.processVideoProcessingJobs();
+    assert.equal(harness.jobs[0].state, "failed", String(data));
+    assert.equal(harness.uploads.length, 0);
+  }
+});
+
+test("explicit targets survive restart and a second receipt failure rolls back both tables", async () => {
+  for (const fail of [false, true]) {
+    const harness = createHarness();
+    const request = uploadRequest();
+    request.headers.set("x-target-engine-ids", fail ? "postiz-default,buffer-default" : " Buffer-default,buffer-default");
+    assert.equal((await harness.route.POST(request)).status, 202);
+    harness.reload();
+    if (fail) harness.failEngine = "buffer-default";
+    await harness.processing.processVideoProcessingJobs();
+    assert.equal(harness.uploads.length, fail ? 2 : 1);
+    assert.equal(harness.jobs[0].state, fail ? "failed" : "succeeded");
+    assert.equal(harness.receipts.length, fail ? 0 : 1);
+    assert.deepEqual(harness.engineReceipts, fail ? [] : [{ kind: "video", mediaId: harness.receipts[0].id,
+      engineId: "buffer-default", owner: "owner", externalId: "buffer-default" }]);
+  }
+});
+
 const context = id => ({ params: Promise.resolve({ jobId: id }) });
 
 test("POST returns 202 after durable input/queue commit and never waits for permanently pending normalization", async () => {
@@ -351,6 +409,7 @@ test("ready receipt INSERT rolls back with failed job success UPDATE", async () 
   harness.failSuccessUpdate = true;
   await harness.processing.processVideoProcessingJobs();
   assert.equal(harness.jobs[0].state, "failed");
+  assert.equal(harness.engineReceipts.length, 0);
   assert.equal(harness.receipts.length, 0);
 });
 

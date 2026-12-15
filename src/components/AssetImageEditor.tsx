@@ -23,6 +23,8 @@ interface AssetImageEditorProps {
   allowUrlInput?: boolean;
   /** Label for a value that is neither an uploaded data URL nor the original article image. */
   urlSourceLabel?: string;
+  /** Optional target engine IDs so new uploads go directly to the selected publishing engines. */
+  targetEngineIds?: string[];
   variant?: "default" | "composer";
   onChange: (imageUrl: string) => void;
   onBusyChange: (busy: boolean) => void;
@@ -41,6 +43,7 @@ export default function AssetImageEditor({
   disabled = false,
   allowUrlInput = true,
   urlSourceLabel,
+  targetEngineIds,
   variant = "default",
   onChange,
   onBusyChange
@@ -159,7 +162,7 @@ export default function AssetImageEditor({
         const video = await (processingJob ? resumeVideoProcessing(processingJob, controller.signal, updateProcessing)
           : uploadVideo(file, controller.signal, progress => {
             if (sequence === uploadSequence.current) setVideoProgress(progress);
-          }, updateProcessing));
+          }, updateProcessing, targetEngineIds));
         if (sequence !== uploadSequence.current || latestMediaKey.current !== originalMediaKey) return;
         onVideoChange?.(video.id);
         setImageUploads([]);
@@ -218,7 +221,7 @@ export default function AssetImageEditor({
     try {
       // Keep the legacy image visible until a new file also succeeds.
       if (imageMediaIds === undefined && value && !videoMediaId) {
-        const legacy = await importLegacyImage(value, controller.signal);
+        const legacy = await importLegacyImage(value, controller.signal, targetEngineIds);
         if (!active()) return;
         ids = [legacy.id];
       }
@@ -226,7 +229,7 @@ export default function AssetImageEditor({
         if (!active()) return;
         updateItem(item.file, "uploading");
         try {
-          const image = await uploadImage(item.file, controller.signal);
+          const image = await uploadImage(item.file, controller.signal, targetEngineIds);
           if (!active()) return;
           if (ids.some(id => id.toLowerCase() === image.id.toLowerCase())) {
             updateItem(item.file, "succeeded");

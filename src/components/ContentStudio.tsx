@@ -56,9 +56,9 @@ import type { ProjectSnapshot } from "@/lib/project-schema";
 import { getAssetStatusFields, getPersistedAssets, getPublishBadge, getSubmissionBindingKey, getSubmissionStatusQueries, mergeSubmissionStatus, shouldPollSubmission } from "@/lib/submission-status";
 import { fetchAssetDraftTasks, mergeDraftTask } from "@/lib/draft-submission-client";
 import { isDraftSubmissionTask, type DraftSubmissionTask } from "@/lib/draft-submission-types";
-import { getMatchingSocialAccounts } from "@/lib/social-account-platform";
+import { getMatchingSocialAccounts, normalizeSocialPlatform } from "@/lib/social-account-platform";
 import { createClientId } from "@/lib/client-id";
-import type { ReviewStatus, SubmissionStatusSnapshot } from "@/lib/types";
+import type { EngineHealth, ReviewStatus, SubmissionStatusSnapshot } from "@/lib/types";
 import { alignSourceConfig, ImportedSource } from "@/lib/source-config";
 import SocialPreview from "@/components/SocialPreview";
 import AssetImageEditor from "@/components/AssetImageEditor";
@@ -259,6 +259,7 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
   const [rewriteError, setRewriteError] = useState("");
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [socialAccounts, setSocialAccounts] = useState<SocialAccount[]>([]);
+  const [engines, setEngines] = useState<EngineHealth[]>([]);
   const [postizConfigured, setPostizConfigured] = useState<boolean>(false);
   const [postizUiUrl, setPostizUiUrl] = useState<string>("");
   const [postizOAuthConfigured, setPostizOAuthConfigured] = useState(false);
@@ -267,9 +268,9 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
   const [connectionNotice, setConnectionNotice] = useState("");
   const channelRequestSequence = useRef(0);
   const [connectOpen, setConnectOpen] = useState(false);
-  // Distinguishes "Postiz is unreachable" from "no accounts connected yet"; the connect dialog
-  // shows a different message for each, and swallowing the error made the two look identical.
+  // Distinguishes "all publishing engines are unreachable" from "one engine degraded" or "no accounts yet".
   const [channelsError, setChannelsError] = useState("");
+  const [channelsPartialError, setChannelsPartialError] = useState("");
   const [drawerMode, setDrawerMode] = useState<"edit" | "preview">("edit");
   const [publishModalAsset, setPublishModalAsset] = useState<ContentAsset | null>(null);
   const [publishHistory, setPublishHistory] = useState<PublishHistoryEntry[]>([]);
@@ -288,12 +289,14 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
   }, []);
   const [selectedAccountId, setSelectedAccountId] = useState<string>("");
   const matchingAccounts = getMatchingSocialAccounts(socialAccounts, publishModalAsset?.platform);
-  // Render and submit the valid fallback immediately, before the selection effect catches up.
-  const effectiveSelectedAccountId = matchingAccounts.some(account => account.id === selectedAccountId)
-    ? selectedAccountId : matchingAccounts[0]?.id || "";
+  const preferredAccountId = selectedAccountId || publishModalAsset?.targetAccountId;
+  const effectiveSelectedAccountId = preferredAccountId
+    ? matchingAccounts.find(account => account.id === preferredAccountId)?.id ?? ""
+    : matchingAccounts[0]?.id ?? "";
   useEffect(() => {
-    setSelectedAccountId(effectiveSelectedAccountId);
-  }, [effectiveSelectedAccountId]);
+    if (!publishModalAsset) setSelectedAccountId("");
+    else if (effectiveSelectedAccountId) setSelectedAccountId(effectiveSelectedAccountId);
+  }, [publishModalAsset, effectiveSelectedAccountId]);
   const publishing = Boolean(publishModalAsset && (acceptingAssetIds.includes(publishModalAsset.id)
     || publishModalAsset.publishStatus === "publishing" || publishModalAsset.publishStatus === "pending_unknown"));
   // Conversations are kept per asset so reopening the drawer continues where the editor left off.
@@ -309,18 +312,21 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
     setChannelsLoading(true);
     try {
       const res = await fetch("/api/social/channels", { cache: "no-store" });
-      const data = await readJson<{ configured?: boolean; oauthConfigured?: boolean; accounts?: SocialAccount[]; uiUrl?: string | null; error?: string }>(res);
+      const data = await readJson<{ configured?: boolean; oauthConfigured?: boolean; accounts?: SocialAccount[]; engines?: EngineHealth[]; uiUrl?: string | null; error?: string; partialError?: string }>(res);
       if (requestSequence !== channelRequestSequence.current) return;
       if (res.status === 401 || res.status === 403) {
         setSocialAccounts([]);
-        setSelectedAccountId("");
+        setEngines([]);
         setPostizOAuthConfigured(false);
+        setChannelsPartialError("");
         throw new Error(data.error || "Sign in to continue.");
       }
       if (!res.ok) throw new Error(data.error || "Could not reach the server.");
       setPostizConfigured(Boolean(data.configured));
       setPostizOAuthConfigured(Boolean(data.oauthConfigured));
       setPostizUiUrl(data.uiUrl || "");
+      setEngines(Array.isArray(data.engines) ? data.engines : []);
+      setChannelsPartialError(typeof data.partialError === "string" ? data.partialError : "");
       if (data.error) throw new Error(data.error);
       setChannelsError("");
       const accounts = Array.isArray(data.accounts) ? data.accounts : null;
@@ -1142,17 +1148,25 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
       notify(t("No social accounts are available. Connect one or ask an administrator to assign one."));
       return;
     }
-    // Match strictly by platform. Falling back to an arbitrary account could hand an X post to
-    // a Facebook channel, so assets whose platform has no connected account are skipped and reported.
-    const matches = assets.map(asset => ({
-      asset,
-      account: getMatchingSocialAccounts(socialAccounts, asset.platform)[0]
-    }));
-    const missingPlatforms = [...new Set(matches.filter(m => !m.account).map(m => m.asset.platform))];
-    if (missingPlatforms.length) {
+    // Match strictly by platform. When a platform has multiple accounts across engines and the asset
+    // has not been explicitly bound to one, skip it rather than blindly picking the first account.
+    const matches = assets.map((asset) => {
+      const candidates = getMatchingSocialAccounts(socialAccounts, asset.platform);
+      const explicit = asset.targetAccountId
+        ? candidates.find((candidate) => candidate.id === asset.targetAccountId)
+        : undefined;
+      if (asset.targetAccountId) return { asset, account: explicit, ambiguous: false };
+      if (candidates.length === 1) return { asset, account: candidates[0], ambiguous: false };
+      return { asset, account: undefined, ambiguous: candidates.length > 1 };
+    });
+    const ambiguousPlatforms = [...new Set(matches.filter(m => m.ambiguous).map(m => m.asset.platform))];
+    const missingPlatforms = [...new Set(matches.filter(m => !m.account && !m.ambiguous).map(m => m.asset.platform))];
+    if (ambiguousPlatforms.length) {
+      notify(`${t("Skipped platforms with multiple accounts; choose an account per asset")}: ${ambiguousPlatforms.join(", ")}`);
+    } else if (missingPlatforms.length) {
       notify(`${t("Skipped assets with no matching account")}: ${missingPlatforms.join(", ")}`);
     }
-    const toSubmit = matches.filter((m): m is { asset: ContentAsset; account: SocialAccount } => Boolean(m.account));
+    const toSubmit = matches.filter((m): m is { asset: ContentAsset; account: SocialAccount; ambiguous: false } => Boolean(m.account));
     if (!toSubmit.length) return;
     const projectId = currentProjectRef.current;
     const projectEpoch = packSequence.current;
@@ -1378,8 +1392,10 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
               key={postEditorSession}
               postId={postsComposing ? "new" : activePostId}
               accounts={socialAccounts}
+              engines={engines}
               accountsLoading={channelsLoading}
               accountsError={channelsError}
+              accountsPartialError={channelsPartialError}
               postizUiUrl={postizUiUrl}
               isAdmin={user.role === "admin"}
               onBack={backToPosts}
@@ -1431,8 +1447,8 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
             <AssetsView assets={assets} filteredAssets={filteredAssets} filter={assetFilter} setFilter={setAssetFilter} onOpen={openAsset} onPublish={(asset) => setPublishModalAsset(asset)} onGenerate={() => analysis && generateContent()} onExport={() => setView("export")} loading={loading} usedFallback={usedFallback} pendingPlatforms={pendingPlatforms} targetCount={selectedPlatforms.length} config={config} />
           )}
           {view === "export" && <ExportView assets={assets} submittedCount={assets.filter(asset => asset.publishStatus === "drafted").length} onExport={exportPackage} onBatchSubmitDrafts={batchSubmitDrafts} loading={loading} socialAccountsCount={socialAccounts.length} />}
-          {view === "accounts" && <SocialAccountsView accounts={socialAccounts} configured={postizConfigured} uiUrl={postizUiUrl} loading={channelsLoading} error={channelsError} notice={connectionNotice} syncedAt={channelsSyncedAt} isAdmin={user.role === "admin"} onAddAccount={() => setConnectOpen(true)} onRefresh={loadChannels} />}
-          {view === "settings" && <SettingsView canManageMembers={user.role === "admin"} postizConfigured={postizConfigured} socialAccounts={socialAccounts} onManageAccounts={() => setView("accounts")} />}
+          {view === "accounts" && <SocialAccountsView accounts={socialAccounts} engines={engines} configured={postizConfigured} uiUrl={postizUiUrl} loading={channelsLoading} error={channelsError} partialError={channelsPartialError} notice={connectionNotice} syncedAt={channelsSyncedAt} isAdmin={user.role === "admin"} onAddAccount={() => setConnectOpen(true)} onRefresh={loadChannels} />}
+          {view === "settings" && <SettingsView canManageMembers={user.role === "admin"} postizConfigured={postizConfigured} engines={engines} socialAccounts={socialAccounts} onManageAccounts={() => setView("accounts")} />}
         </div>
       </main>
 
@@ -1617,6 +1633,8 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
                   <div className="account-select-grid" style={{ marginTop: 6 }}>
                     {matchingAccounts.map((account) => {
                       const isSelected = effectiveSelectedAccountId === account.id;
+                      const canonical = account.platform ?? normalizeSocialPlatform(account.identifier);
+                      const hasSameNameSibling = matchingAccounts.filter((other) => other.name.trim().toLowerCase() === account.name.trim().toLowerCase()).length > 1;
                       return (
                         <div
                           key={account.id}
@@ -1632,7 +1650,7 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
                           )}
                           <div className="account-info">
                             <strong>{account.name}</strong>
-                            <span>{account.identifier.toUpperCase()}</span>
+                            <span>{(canonical || account.identifier).toUpperCase()}{(hasSameNameSibling || engines.length > 1) && account.engineLabel ? ` · ${account.engineLabel}` : ""}</span>
                           </div>
                           {isSelected && <Check size={16} color="#18181b" />}
                         </div>
@@ -1642,6 +1660,9 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
                 )}
               </div>
 
+              {preferredAccountId && !effectiveSelectedAccountId && matchingAccounts.length > 0 && !channelsLoading && !channelsError && (
+                <div className="info-banner" role="alert">{t("Select an available account for this platform.")}</div>
+              )}
               {publishModalAsset.publishStatus === "publishing" && <p className="submission-status" role="status"><Loader2 size={14} className="spin" aria-hidden="true" />{t("Processing draft…")}</p>}
               {publishModalAsset.publishError && <div className="info-banner" role="alert">{t(publishModalAsset.publishError)}</div>}
               {publishModalAsset.submissionTask?.warning && <div className="info-banner" role="status">{t(publishModalAsset.submissionTask.warning)}</div>}
@@ -1683,6 +1704,7 @@ export default function ContentStudio({ user, claimedProjects }: { user: User; c
         onClose={() => setConnectOpen(false)}
         configured={postizConfigured}
         oauthConfigured={postizOAuthConfigured}
+        engines={engines}
         loading={channelsLoading}
         uiUrl={postizUiUrl}
         accounts={socialAccounts}
@@ -1973,7 +1995,7 @@ function ExportView({ assets, submittedCount, onExport, onBatchSubmitDrafts, loa
   );
 }
 
-function SettingsView({ canManageMembers, postizConfigured, socialAccounts, onManageAccounts }: { canManageMembers: boolean; postizConfigured: boolean; socialAccounts: SocialAccount[]; onManageAccounts: () => void }) {
+function SettingsView({ canManageMembers, postizConfigured, engines = [], socialAccounts, onManageAccounts }: { canManageMembers: boolean; postizConfigured: boolean; engines?: EngineHealth[]; socialAccounts: SocialAccount[]; onManageAccounts: () => void }) {
   const t = useTranslation();
-  return <><div className="page-heading compact-heading"><div><div className="eyebrow">{t("WORKSPACE SETTINGS")}</div><h1>{t("Keep the system")} <em>{t("on-brand.")}</em></h1><p>{t("System settings and third-party platform connection status.")}</p></div></div><div className="settings-grid"><div className="settings-card"><div className="settings-card-icon" style={{ background: "#27272a", color: "#fff" }}><Send size={18} /></div><h2>{t("Postiz social account hosting")}</h2><p>{postizConfigured ? t("Connected to the Postiz instance; submitted drafts wait there for review.") : t("Set POSTIZ_API_URL and POSTIZ_API_KEY in the environment.")}</p><div style={{ marginTop: 10, fontSize: 12 }}><strong>{t(canManageMembers ? "All social accounts" : "My social accounts")} ({socialAccounts.length})：</strong>{socialAccounts.length > 0 ? (<div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>{socialAccounts.map(acc => (<span key={acc.id} className="platform-chip" style={{ fontSize: 11 }}>{acc.name} ({acc.identifier})</span>))}</div>) : (<div style={{ color: "var(--text-muted)", marginTop: 4 }}>{t(canManageMembers ? "No social accounts yet. Connect a platform in Postiz." : "No accounts available. Connect one or ask an administrator to assign one.")}</div>)}</div><div style={{ marginTop: 14, display: "flex", gap: 8 }}><button type="button" className="secondary-button" onClick={onManageAccounts}><RefreshCw size={13} /> {t("Manage accounts")}</button></div></div><div className="settings-card"><div className="settings-card-icon"><Sparkles size={18} /></div><h2>{t("Brand voice")}</h2><p>{t("Clear, evidence-led, approachable. Never sensational or investment-advisory.")}</p><button className="secondary-button">{t("Edit voice")} <ArrowRight size={14} /></button></div><div className="settings-card"><div className="settings-card-icon"><ShieldCheck size={18} /></div><h2>{t("Safety rules")}</h2><p>{t("Financial, broker, legal and regulatory claims always require human approval.")}</p><button className="secondary-button">{t("Manage rules")} <ArrowRight size={14} /></button></div>{canManageMembers && <MembersPanel canManageMembers={canManageMembers} />}{canManageMembers === true && <FeishuSettingsPanel canManageMembers={canManageMembers} />}</div></>;
+  return <><div className="page-heading compact-heading"><div><div className="eyebrow">{t("WORKSPACE SETTINGS")}</div><h1>{t("Keep the system")} <em>{t("on-brand.")}</em></h1><p>{t("System settings and third-party platform connection status.")}</p></div></div><div className="settings-grid"><div className="settings-card"><div className="settings-card-icon" style={{ background: "#27272a", color: "#fff" }}><Send size={18} /></div><h2>{t("Postiz social account hosting")}</h2><p>{postizConfigured ? t("Connected to the Postiz instance; submitted drafts wait there for review.") : t("Set POSTIZ_API_URL and POSTIZ_API_KEY in the environment.")}</p>{engines.length > 0 && <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>{engines.map((engine) => <span key={engine.id} className="platform-chip" style={{ fontSize: 11 }}>{engine.label}: {engine.ok ? `${engine.accountCount ?? 0} ${t("connected")}` : t("Unavailable")}</span>)}</div>}<div style={{ marginTop: 10, fontSize: 12 }}><strong>{t(canManageMembers ? "All social accounts" : "My social accounts")} ({socialAccounts.length})：</strong>{socialAccounts.length > 0 ? (<div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>{socialAccounts.map(acc => (<span key={acc.id} className="platform-chip" style={{ fontSize: 11 }}>{acc.name} ({acc.platform || acc.identifier})</span>))}</div>) : (<div style={{ color: "var(--text-muted)", marginTop: 4 }}>{t(canManageMembers ? "No social accounts yet. Connect a platform in Postiz." : "No accounts available. Connect one or ask an administrator to assign one.")}</div>)}</div><div style={{ marginTop: 14, display: "flex", gap: 8 }}><button type="button" className="secondary-button" onClick={onManageAccounts}><RefreshCw size={13} /> {t("Manage accounts")}</button></div></div><div className="settings-card"><div className="settings-card-icon"><Sparkles size={18} /></div><h2>{t("Brand voice")}</h2><p>{t("Clear, evidence-led, approachable. Never sensational or investment-advisory.")}</p><button className="secondary-button">{t("Edit voice")} <ArrowRight size={14} /></button></div><div className="settings-card"><div className="settings-card-icon"><ShieldCheck size={18} /></div><h2>{t("Safety rules")}</h2><p>{t("Financial, broker, legal and regulatory claims always require human approval.")}</p><button className="secondary-button">{t("Manage rules")} <ArrowRight size={14} /></button></div>{canManageMembers && <MembersPanel canManageMembers={canManageMembers} />}{canManageMembers === true && <FeishuSettingsPanel canManageMembers={canManageMembers} />}</div></>;
 }

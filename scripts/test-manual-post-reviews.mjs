@@ -1,21 +1,17 @@
 // Run the real storage SQL and submission orchestration with an isolated SQL adapter and fake fetch.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import typescript from "typescript";
+
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
 
 const nativeRequire = createRequire(import.meta.url);
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 function loadModule(relativePath, dependencies = {}) {
-  const { outputText } = typescript.transpileModule(readFileSync(new URL(relativePath, import.meta.url), "utf8"), {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true }
-  });
-  const compiledModule = { exports: {} };
-  new Function("require", "module", "exports", outputText)(
-    dependency => dependencies[dependency] ?? (["./image-types", "@/lib/image-types"].includes(dependency) ? loadModule("../src/lib/image-types.ts") : nativeRequire(dependency)), compiledModule, compiledModule.exports
-  );
-  return compiledModule.exports;
+  return loadTsModule(relativePath, dependencies, scriptsDir);
 }
 
 const postId = "11111111-1111-4111-8111-111111111111";
@@ -31,27 +27,27 @@ function createHarness() {
     CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, disabled INTEGER, display_name TEXT);
     CREATE TABLE posts (id TEXT PRIMARY KEY, owner_user_id TEXT, title TEXT, content TEXT, image_data TEXT,
       image_thumb TEXT, image_name TEXT, image_width INTEGER, image_height INTEGER, version INTEGER,
-      created_at TEXT, updated_at TEXT, video_media_id TEXT, image_media_ids TEXT, publish_mode TEXT DEFAULT 'draft', scheduled_at TEXT);
-    CREATE TABLE post_targets (id TEXT, post_id TEXT, integration_id TEXT, platform TEXT, account_name TEXT,
+      created_at TEXT, updated_at TEXT, video_media_id TEXT, image_media_ids TEXT, youtube_category_id TEXT DEFAULT NULL, publish_mode TEXT DEFAULT 'draft', scheduled_at TEXT);
+    CREATE TABLE post_targets (id TEXT, post_id TEXT, integration_id TEXT, engine_id TEXT DEFAULT 'postiz-default', platform TEXT, account_name TEXT,
       status TEXT, snapshot_version INTEGER, postiz_post_id TEXT, audit_id TEXT, warning TEXT, error TEXT,
       submitted_at TEXT, created_at TEXT, updated_at TEXT, attempt_id TEXT, attempt_started_at TEXT);
     CREATE TABLE social_publishes (id TEXT PRIMARY KEY, project_id TEXT, asset_id TEXT, integration_id TEXT,
       published_by TEXT, postiz_post_id TEXT);
     CREATE TABLE social_post_tracking (publish_audit_id TEXT PRIMARY KEY, postiz_post_id TEXT, review_status TEXT,
       state TEXT, save_action TEXT, postiz_publish_date TEXT, rejected_detected_at TEXT,
-      last_checked_at TEXT, confirmed_at TEXT, release_url TEXT, last_error TEXT);
+      last_checked_at TEXT, confirmed_at TEXT, release_url TEXT, last_error TEXT, last_error_kind TEXT DEFAULT NULL);
     CREATE TABLE draft_submissions (id TEXT PRIMARY KEY, owner_user_id TEXT, kind TEXT, source_id TEXT,
       project_id TEXT, integration_id TEXT, attempt_id TEXT, request_key TEXT UNIQUE, fingerprint TEXT,
       active_key TEXT UNIQUE, snapshot TEXT, state TEXT, lease_token TEXT, lease_expires_at TEXT,
       audit_id TEXT, postiz_post_id TEXT, warning TEXT, error TEXT, created_at TEXT, updated_at TEXT, finished_at TEXT);
     INSERT INTO users VALUES ('owner', 'member', 0, 'Owner');
     INSERT INTO posts VALUES ('${postId}', 'owner', 'Frozen title', 'Frozen content', NULL, NULL, NULL, NULL,
-      NULL, 4, '${submittedAt}', '${submittedAt}', NULL, NULL, 'draft', NULL);
-    INSERT INTO post_targets VALUES ('target', '${postId}', 'account', 'x', 'Account', 'accepted', 4,
+      NULL, 4, '${submittedAt}', '${submittedAt}', NULL, NULL, NULL, 'draft', NULL);
+    INSERT INTO post_targets VALUES ('target', '${postId}', 'account', 'postiz-default', 'x', 'Account', 'accepted', 4,
       'old-upstream', '${auditId}', NULL, NULL, '${submittedAt}', '${submittedAt}', '${submittedAt}', NULL, NULL);
     INSERT INTO social_publishes VALUES ('${auditId}', NULL, '${postId}', 'account', 'owner', 'old-upstream');
     INSERT INTO social_post_tracking VALUES ('${auditId}', 'old-upstream', 'rejected', 'DRAFT', 'pass',
-      '2030-03-01 00:00:00.000', '${new Date().toISOString().slice(0, 23).replace("T", " ")}', '${submittedAt}', NULL, NULL, NULL);
+      '2030-03-01 00:00:00.000', '${new Date().toISOString().slice(0, 23).replace("T", " ")}', '${submittedAt}', NULL, NULL, NULL, NULL);
   `);
   const statements = [];
   let transactionOpen = false;
@@ -182,7 +178,7 @@ async function withHarness(callback) {
 }
 
 test("strict current binding projects rejection consistently in details, list, counts and overview", () => withHarness(async harness => {
-  harness.sql.exec(`INSERT INTO post_targets VALUES ('second', '${postId}', 'second', 'x', 'Second', 'accepted', 4,
+  harness.sql.exec(`INSERT INTO post_targets VALUES ('second', '${postId}', 'second', 'postiz-default', 'x', 'Second', 'accepted', 4,
     NULL, NULL, NULL, NULL, '${submittedAt}', '${submittedAt}', '${submittedAt}', NULL, NULL)`);
   const detail = await harness.storage.getManualPost("owner", postId);
   assert.deepEqual(detail.targets.map(target => target.status), ["rejected", "accepted"]);
@@ -210,7 +206,7 @@ test("team reads expose only the submitted version, with per-account publication
 
   sql.exec(`UPDATE post_targets SET status='accepted', snapshot_version=4;
     UPDATE social_post_tracking SET state='PUBLISHED', review_status='unknown', release_url='https://example.invalid/published';
-    INSERT INTO post_targets VALUES ('failed', '${postId}', 'other-account', 'linkedin', 'Other', 'accepted', 4,
+    INSERT INTO post_targets VALUES ('failed', '${postId}', 'other-account', 'postiz-default', 'linkedin', 'Other', 'accepted', 4,
       'other-upstream', 'other-audit', NULL, NULL, '${submittedAt}', '${submittedAt}', '${submittedAt}', NULL, NULL);
     INSERT INTO social_publishes VALUES ('other-audit', NULL, '${postId}', 'other-account', 'owner', 'other-upstream');
     INSERT INTO social_post_tracking (publish_audit_id, postiz_post_id, state, last_checked_at, last_error)

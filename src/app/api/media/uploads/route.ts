@@ -2,7 +2,8 @@ import { after, NextRequest, NextResponse } from "next/server";
 import { currentUser, unauthorized } from "@/lib/auth";
 import { databaseConfigured } from "@/lib/project-db";
 import { isSameOrigin } from "@/lib/same-origin";
-import { getPostizConfig } from "@/lib/postiz";
+import { listConfiguredEngines } from "@/lib/publishing-engines/registry";
+import { ENGINE_ID_PATTERN } from "@/lib/publishing-engines/types";
 import { isVideoMediaId, type VideoAttachment } from "@/lib/video-types";
 import { VideoUploadRequestConflictError } from "@/lib/video-uploads";
 import {
@@ -39,7 +40,10 @@ export async function POST(request: NextRequest) {
     const auth = await currentUser();
     if (!auth) return unauthorized();
     if (!databaseConfigured()) return failure("Video storage is unavailable. Ask an administrator to configure storage.", "STORAGE_UNAVAILABLE", 503);
-    if (!getPostizConfig()) return failure("Video uploads are unavailable. Ask an administrator to configure Postiz.", "POSTIZ_UNAVAILABLE", 503);
+    const configuredIds = new Set(listConfiguredEngines().map(engine => engine.id));
+    if (!configuredIds.size) {
+      return failure("Video uploads are unavailable. Ask an administrator to configure a publishing engine.", "POSTIZ_UNAVAILABLE", 503);
+    }
     if (request.headers.get("content-type")?.trim().toLowerCase() !== "video/mp4") {
       return failure("Upload the original MP4 file bytes, not a multipart form.", "INVALID_CONTENT_TYPE", 415);
     }
@@ -48,6 +52,11 @@ export async function POST(request: NextRequest) {
     const requestId = requestIdHeader.toLowerCase();
     const name = readVideoFilename(request.headers.get("x-file-name"));
     const expectedBytes = readVideoContentLength(request.headers.get("content-length"));
+    const rawTargets = request.headers.get("x-target-engine-ids");
+    const targetEngineIds = [...new Set(rawTargets?.split(",").map(id => id.trim().toLowerCase()))];
+    if (targetEngineIds.length > 10 || targetEngineIds.some(id => !ENGINE_ID_PATTERN.test(id) || !configuredIds.has(id))) {
+      return failure("Choose up to 10 configured publishing engines.", "INVALID_TARGET_ENGINES", 400);
+    }
     releaseSlot = acquireVideoUploadSlot(auth.user.id);
 
     // Preflight also fails closed on a missing migration, before receiving or uploading a large file.
@@ -64,7 +73,8 @@ export async function POST(request: NextRequest) {
     request.signal.throwIfAborted();
     registrationStarted = true;
     const registered = await registerVideoProcessingJob({ id: input.id,
-      ownerUserId: auth.user.id, requestId, checksum: received.checksum, name, bytes: received.bytes
+      ownerUserId: auth.user.id, requestId, checksum: received.checksum, name, bytes: received.bytes,
+      targetEngineIds
     }, request.signal);
     if ("video" in registered) return success(registered.video, 200);
     // This callback only wakes the durable worker; receiving the request never awaits media processing.

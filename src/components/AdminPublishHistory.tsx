@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
 import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform } from "@/lib/types";
 import { formatPostTimestamp } from "@/lib/post-types";
 import type { AdminPublishHistoryResponse, AdminPublishStatus } from "@/lib/admin-publish-types";
@@ -68,7 +69,8 @@ export default function AdminPublishHistory() {
       {data && !data.publishes.length && <div className="posts-empty"><ShieldCheck size={21} aria-hidden="true" /><strong>{t(page === 1 ? "No AI publish history yet." : "No records on this page.")}</strong></div>}
       {Boolean(data?.publishes.length) && <div className="posts-list">
         {data?.publishes.map((publish) => {
-          const meta = PLATFORM_META[publish.platform as SocialPlatform];
+          const canonical = normalizeSocialPlatform(publish.platform);
+          const meta = canonical ? PLATFORM_META[canonical as SocialPlatform] : undefined;
           const platform = meta?.label ? t(meta.label) : publish.platform;
           return <article className="posts-row" key={publish.id}>
             <div className="posts-row-open">

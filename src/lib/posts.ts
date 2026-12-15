@@ -4,6 +4,7 @@ import { database } from "@/lib/project-db";
 import {
   MAX_POST_TARGETS,
   isTargetSetEditable,
+  isValidYoutubeCategoryId,
   parsePostTimestamp,
   publishScheduleError,
   type ManualPostDetail,
@@ -16,9 +17,11 @@ import {
   type PostsCounts,
   type TeamPostFilterOptions
 } from "./post-types";
+import { DEFAULT_POSTIZ_ENGINE_ID } from "./publishing-engines/types";
 import type { ValidatedPostImage } from "./post-media";
 import { getVideoUpload } from "@/lib/video-uploads";
 import { getImageUploads } from "@/lib/image-uploads";
+import { resolvePreviewUrlForMedia } from "@/lib/media-engine-uploads";
 import { areImageMediaIds, getImagePreviewUrl } from "./image-types";
 import { getSocialAccountIdentifiers } from "./social-account-platform";
 
@@ -57,6 +60,7 @@ interface PostRow extends RowDataPacket {
   image_width: number | null;
   image_height: number | null;
   video_media_id: string | null;
+  youtube_category_id?: string | null;
   publish_mode: PostPublishMode;
   scheduled_at: string | null;
   version: number;
@@ -66,6 +70,7 @@ interface PostRow extends RowDataPacket {
 
 interface TargetRow extends RowDataPacket {
   integration_id: string;
+  engine_id?: string | null;
   platform: string;
   account_name: string;
   status: PostTargetStatus;
@@ -205,6 +210,7 @@ function listItemEditable(row: Pick<ListedPostRow, "accepted_count" | "rejected_
 function toTarget(row: TargetRow): PostTarget {
   return {
     integrationId: String(row.integration_id),
+    ...(typeof row.engine_id === "string" && row.engine_id.trim() ? { engineId: row.engine_id.trim() } : {}),
     platform: String(row.platform || ""),
     accountName: String(row.account_name || ""),
     status: row.status,
@@ -238,6 +244,7 @@ export function toPostDetail(row: PostRow, targets: PostTarget[]): ManualPostDet
       : row.image_data ? `/api/posts/${row.id}/image?v=${imageEpoch}` : null,
     ...(imageMediaIds !== undefined ? { imageMediaIds } : {}),
     videoMediaId: row.video_media_id ?? null,
+    ...(row.youtube_category_id ? { youtubeCategoryId: String(row.youtube_category_id) } : { youtubeCategoryId: null }),
     publishMode: row.publish_mode ?? "draft",
     scheduledAt: parsePostTimestamp(row.scheduled_at)?.toISOString() ?? null,
     imageName: row.image_name ? String(row.image_name) : null,
@@ -272,7 +279,7 @@ export async function sweepStaleSubmissions(ownerUserId: string): Promise<number
 
 export async function loadPostRow(ownerUserId: string, postId: string): Promise<PostRow | null> {
   const [rows] = await database().execute<PostRow[]>(
-    "SELECT id, title, content, image_data, image_media_ids, image_thumb, image_name, image_width, image_height, video_media_id, publish_mode, scheduled_at, version, created_at, updated_at FROM posts WHERE id=? AND owner_user_id=?",
+    "SELECT id, title, content, image_data, image_media_ids, image_thumb, image_name, image_width, image_height, video_media_id, youtube_category_id, publish_mode, scheduled_at, version, created_at, updated_at FROM posts WHERE id=? AND owner_user_id=?",
     [postId, ownerUserId]
   );
   return rows.length ? rows[0] : null;
@@ -280,7 +287,7 @@ export async function loadPostRow(ownerUserId: string, postId: string): Promise<
 
 export async function listTargetRows(connection: Pick<PoolConnection, "execute"> | ReturnType<typeof database>, postId: string): Promise<PostTarget[]> {
   const [rows] = await connection.execute<TargetRow[]>(
-    `SELECT t.integration_id, t.platform, t.account_name, ${POST_TARGET_STATUS_SQL} AS status,
+    `SELECT t.integration_id, t.engine_id, t.platform, t.account_name, ${POST_TARGET_STATUS_SQL} AS status,
             t.snapshot_version, t.postiz_post_id, t.audit_id, t.warning, t.error, t.submitted_at
        FROM post_targets t JOIN posts p ON p.id = t.post_id ${POST_TARGET_REVIEW_JOINS}
       WHERE t.post_id=? ORDER BY t.created_at`,
@@ -304,9 +311,9 @@ export async function getSubmittedManualPost(postId: string): Promise<ManualPost
   if (!row) return null;
   const [targets] = await database().execute<(TargetRow & {
     publication_state: PostTarget["publicationState"]; published_at: string | null;
-    release_url: string | null; publication_error: string | null;
+    release_url: string | null; publication_error: string | null; publication_error_kind?: string | null;
   })[]>(
-    `SELECT t.integration_id, t.platform, t.account_name, t.snapshot_version,
+    `SELECT t.integration_id, t.engine_id, t.platform, t.account_name, t.snapshot_version,
             CASE WHEN t.snapshot_version=p.version THEN ${POST_TARGET_STATUS_SQL} ELSE 'not_started' END AS status,
             CASE WHEN t.snapshot_version=p.version THEN t.postiz_post_id END AS postiz_post_id,
             CASE WHEN t.snapshot_version=p.version THEN t.submitted_at END AS submitted_at,
@@ -317,7 +324,7 @@ export async function getSubmittedManualPost(postId: string): Promise<ManualPost
               OR tracking.postiz_publish_date IS NOT NULL
             ) THEN tracking.state END AS publication_state,
             COALESCE(tracking.postiz_publish_date, tracking.confirmed_at) AS published_at,
-            tracking.release_url, tracking.last_error AS publication_error
+            tracking.release_url, tracking.last_error AS publication_error, tracking.last_error_kind AS publication_error_kind
        FROM post_targets t JOIN posts p ON p.id=t.post_id ${POST_TARGET_REVIEW_JOINS}
       WHERE t.post_id=? AND p.version=? AND ${CURRENT_SUBMISSION} ORDER BY t.created_at`, [postId, row.version]
   );
@@ -332,10 +339,11 @@ export async function getSubmittedManualPost(postId: string): Promise<ManualPost
         if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) publishedUrl = url.href;
       } catch { /* Malformed release URL is not useful to the reader. */ }
     }
+    const isPollingError = target.publication_error_kind === "polling"
+      || (!target.publication_error_kind && /^(?:Postiz|Buffer|发布引擎) (?:状态查询失败|尚未确认)/.test(target.publication_error ?? ""));
     return { ...result, publicationState: state, publishedUrl,
       publishedAt: state === "PUBLISHED" ? parsePostTimestamp(target.published_at)?.toISOString() ?? null : null,
-      publicationError: state === "ERROR" && !/^Postiz (?:状态查询失败|尚未确认)/.test(target.publication_error ?? "")
-        ? target.publication_error : null };
+      publicationError: state === "ERROR" && !isPollingError ? target.publication_error : null };
   }));
   const { imageMediaIds, videoMediaId, ...safeDetail } = detail;
   const attachmentUrls = imageMediaIds?.map((_, index) => attachmentUrl(postId, detail.version, String(index)))
@@ -358,12 +366,17 @@ export async function getSubmittedAttachment(postId: string, version: number, at
   if (attachment === "inline") return row.image_media_ids == null && row.image ? { dataUrl: row.image } : null;
   if (attachment === "video") {
     const video = row.video_media_id ? await getVideoUpload(row.owner_user_id, row.video_media_id) : null;
-    return video ? { path: video.postizPath } : null;
+    if (!video) return null;
+    const previewUrl = await resolvePreviewUrlForMedia(row.owner_user_id, "video", video.id, { postizPath: video.postizPath });
+    return { trustedUrl: previewUrl };
   }
   const id = readPostImageMediaIds(row.image_media_ids)?.[Number(attachment)];
   if (!id) return null;
   const [image] = await getImageUploads(row.owner_user_id, [id]);
-  return image ? (thumb ? { dataUrl: image.thumbnailDataUrl } : { path: image.postizPath }) : null;
+  if (!image) return null;
+  if (thumb) return { dataUrl: image.thumbnailDataUrl };
+  const previewUrl = await resolvePreviewUrlForMedia(row.owner_user_id, "image", image.id, { postizPath: image.postizPath });
+  return { trustedUrl: previewUrl };
 }
 
 export interface PostListFilters {
@@ -484,7 +497,7 @@ export async function listManualPosts(ownerUserId: string, filters: PostListFilt
   return { items, total, counts, ...(filterOptions ? { filterOptions } : {}) };
 }
 
-export type PostAccountSnapshot = { integrationId: string; platform: string; accountName: string };
+export type PostAccountSnapshot = { integrationId: string; engineId?: string; platform: string; accountName: string };
 
 export interface CreatePostInput {
   title: string;
@@ -492,6 +505,7 @@ export interface CreatePostInput {
   image: ValidatedPostImage | null;
   imageMediaIds?: string[];
   videoMediaId?: string | null;
+  youtubeCategoryId?: string | null;
   publishMode?: PostPublishMode;
   scheduledAt?: string | null;
   targets: PostAccountSnapshot[];
@@ -547,14 +561,18 @@ export async function createManualPost(ownerUserId: string, input: CreatePostInp
     const image = imageMediaIds === undefined ? input.image : null;
     await validatePostMedia(ownerUserId, Boolean(image), input.videoMediaId, connection, imageMediaIds);
     const schedule = normalizeSchedule(input.publishMode, input.scheduledAt);
+    const youtubeCategoryId = input.youtubeCategoryId && isValidYoutubeCategoryId(input.youtubeCategoryId)
+      ? input.youtubeCategoryId.trim()
+      : null;
     await connection.execute(
-      `INSERT INTO posts (id, owner_user_id, title, content, image_data, image_thumb, image_name, image_width, image_height, image_media_ids, video_media_id, publish_mode, scheduled_at, version, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
+      `INSERT INTO posts (id, owner_user_id, title, content, image_data, image_thumb, image_name, image_width, image_height, image_media_ids, video_media_id, youtube_category_id, publish_mode, scheduled_at, version, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
       [
         id, ownerUserId, input.title, input.content,
         image?.dataUrl ?? null, image?.thumbnailDataUrl ?? null,
         image?.filename ?? null, image?.width ?? null, image?.height ?? null,
         imageMediaIds === undefined ? null : JSON.stringify(imageMediaIds), input.videoMediaId ?? null,
+        youtubeCategoryId,
         schedule.publishMode, schedule.dbScheduledAt,
         now, now
       ]
@@ -575,12 +593,15 @@ export async function createManualPost(ownerUserId: string, input: CreatePostInp
 async function insertTargets(connection: PoolConnection, postId: string, targets: PostAccountSnapshot[], now: string): Promise<void> {
   if (!targets.length) return;
   const values = targets.slice(0, MAX_POST_TARGETS);
-  const placeholders = values.map(() => "(?,?,?,?,?,?,?,?)").join(",");
+  const placeholders = values.map(() => "(?,?,?,?,?,?,?,?,?)").join(",");
   await connection.execute(
-    `INSERT INTO post_targets (id, post_id, integration_id, platform, account_name, status, created_at, updated_at)
+    `INSERT INTO post_targets (id, post_id, integration_id, engine_id, platform, account_name, status, created_at, updated_at)
      VALUES ${placeholders}
-     ON DUPLICATE KEY UPDATE platform=VALUES(platform), account_name=VALUES(account_name), updated_at=VALUES(updated_at)`,
-    values.flatMap((target) => [randomUUID(), postId, target.integrationId, target.platform, target.accountName, "not_started", now, now])
+     ON DUPLICATE KEY UPDATE engine_id=VALUES(engine_id), platform=VALUES(platform), account_name=VALUES(account_name), updated_at=VALUES(updated_at)`,
+    values.flatMap((target) => [
+      randomUUID(), postId, target.integrationId, target.engineId || DEFAULT_POSTIZ_ENGINE_ID,
+      target.platform, target.accountName, "not_started", now, now
+    ])
   );
 }
 
@@ -591,6 +612,7 @@ export type UpdatePostPatch = {
   imageMediaIds?: string[];
   /** Omitted keeps the reference, null removes only the video, an ID replaces all media. */
   videoMediaId?: string | null;
+  youtubeCategoryId?: string | null;
   publishMode?: PostPublishMode;
   /** ISO UTC; omitted keeps the stored time, null clears it. */
   scheduledAt?: string | null;
@@ -668,6 +690,10 @@ export async function updateManualPost(ownerUserId: string, postId: string, vers
       assignments.push("video_media_id=?");
       values.push(patch.videoMediaId);
     }
+    if (patch.youtubeCategoryId !== undefined) {
+      assignments.push("youtube_category_id=?");
+      values.push(patch.youtubeCategoryId && isValidYoutubeCategoryId(patch.youtubeCategoryId) ? patch.youtubeCategoryId.trim() : null);
+    }
     if (patch.publishMode !== undefined || patch.scheduledAt !== undefined) {
       const storedScheduledAt = parsePostTimestamp(rows[0].scheduled_at)?.toISOString() ?? null;
       const schedule = normalizeSchedule(patch.publishMode, patch.scheduledAt, rows[0].publish_mode ?? "draft", storedScheduledAt);
@@ -743,13 +769,14 @@ export async function duplicateManualPost(ownerUserId: string, postId: string): 
     await connection.beginTransaction();
     await validatePostMedia(ownerUserId, imageMediaIds === undefined && Boolean(row.image_data), row.video_media_id, connection, imageMediaIds);
     await connection.execute(
-      `INSERT INTO posts (id, owner_user_id, title, content, image_data, image_thumb, image_name, image_width, image_height, image_media_ids, video_media_id, version, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
+      `INSERT INTO posts (id, owner_user_id, title, content, image_data, image_thumb, image_name, image_width, image_height, image_media_ids, video_media_id, youtube_category_id, version, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
       [id, ownerUserId, row.title, row.content,
         imageMediaIds === undefined ? row.image_data : null, imageMediaIds === undefined ? row.image_thumb : null,
         imageMediaIds === undefined ? row.image_name : null, imageMediaIds === undefined ? row.image_width : null,
         imageMediaIds === undefined ? row.image_height : null,
-        imageMediaIds === undefined ? null : JSON.stringify(imageMediaIds), row.video_media_id ?? null, now, now]
+        imageMediaIds === undefined ? null : JSON.stringify(imageMediaIds), row.video_media_id ?? null,
+        row.youtube_category_id ?? null, now, now]
     );
     await connection.commit();
   } catch (error) {
@@ -794,9 +821,9 @@ export async function overviewSnapshot(ownerUserId: string, withinMs: number): P
     [ownerUserId, since]
   );
   const [targetRows] = await database().execute<(RowDataPacket & {
-    post_id: string; title: string; platform: string; account_name: string; status: PostTargetStatus; submitted_at: string | null; updated_at: string;
+    post_id: string; integration_id?: string; title: string; platform: string; account_name: string; status: PostTargetStatus; submitted_at: string | null; updated_at: string;
   })[]>(
-    `SELECT t.post_id, p.title, t.platform, t.account_name, ${POST_TARGET_STATUS_SQL} AS status,
+    `SELECT t.post_id, t.integration_id, p.title, t.platform, t.account_name, ${POST_TARGET_STATUS_SQL} AS status,
             t.submitted_at,
             CASE WHEN (${POST_TARGET_STATUS_SQL}) = 'rejected'
               THEN COALESCE(tracking.rejected_detected_at, t.updated_at) ELSE t.updated_at END AS updated_at
@@ -830,7 +857,7 @@ export async function overviewSnapshot(ownerUserId: string, withinMs: number): P
           : "submitted";
     const at = row.status !== "rejected" && row.submitted_at ? databaseEpoch(row.submitted_at) : databaseEpoch(row.updated_at);
     activity.push({
-      id: `target-${row.post_id}-${row.account_name}-${kind}-${at}`,
+      id: `target-${row.post_id}-${row.integration_id || row.account_name}-${kind}-${at}`,
       kind,
       postId: String(row.post_id),
       title: String(row.title || ""),

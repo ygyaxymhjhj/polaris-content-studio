@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { database } from "@/lib/project-db";
+import { recordMediaEngineUpload, type StoredMediaEngineUpload } from "./media-engine-uploads";
 import { areImageMediaIds, isImageMediaId, type ImageAttachment } from "./image-types";
 
 export interface StoredImageUpload extends ImageAttachment {
@@ -54,21 +55,46 @@ export async function findImageRequest(ownerUserId: string, requestId: string): 
   return rows.length ? fromRow(rows[0]) : null;
 }
 
-export async function recordImageUpload(input: Omit<StoredImageUpload, "id">): Promise<StoredImageUpload> {
-  const image = { ...input, id: randomUUID() };
+type ImageReceipt = Omit<StoredMediaEngineUpload, "mediaId" | "mediaKind" | "ownerUserId">;
+
+export async function recordImageUpload(
+  input: Omit<StoredImageUpload, "id" | "postizMediaId" | "postizPath">,
+  receipts: readonly ImageReceipt[]
+): Promise<StoredImageUpload> {
+  const primary = receipts[0];
+  if (!primary) throw new Error("Missing image upload receipt.");
+  const image = { ...input, id: randomUUID(), postizMediaId: primary.externalMediaId, postizPath: primary.externalUrl };
+  const connection = await database().getConnection();
+  let inserted = false;
   try {
-    await database().execute(
+    await connection.beginTransaction();
+    await connection.execute(
       `INSERT INTO image_uploads
         (id, owner_user_id, request_id, checksum, postiz_media_id, postiz_path, filename, byte_size, width, height, thumbnail_data)
        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       [image.id, image.ownerUserId, image.requestId, image.checksum, image.postizMediaId, image.postizPath,
         image.name, image.bytes, image.width, image.height, image.thumbnailDataUrl]
     );
+    inserted = true;
+    for (const receipt of receipts) {
+      await recordMediaEngineUpload({
+        ...receipt, mediaKind: "image", mediaId: image.id, ownerUserId: image.ownerUserId
+      }, connection);
+    }
+    await connection.commit();
     return image;
   } catch (error) {
-    if ((error as { code?: string }).code !== "ER_DUP_ENTRY") throw error;
-    const existing = await findImageRequest(input.ownerUserId, input.requestId);
-    if (!existing || existing.checksum !== input.checksum) throw new Error("The image upload request has changed.");
-    return existing;
+    try {
+      await connection.rollback();
+    } catch (rollbackError) {
+      connection.destroy();
+      throw rollbackError;
+    }
+    if (inserted || (error as { code?: string }).code !== "ER_DUP_ENTRY") throw error;
+  } finally {
+    connection.release();
   }
+  const existing = await findImageRequest(input.ownerUserId, input.requestId);
+  if (!existing || existing.checksum !== input.checksum) throw new Error("The image upload request has changed.");
+  return existing;
 }

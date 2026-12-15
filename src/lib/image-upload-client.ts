@@ -2,7 +2,14 @@ import { createClientId } from "./client-id";
 import { prepareUploadedImage, type PreparedImage } from "./image-upload";
 import { isImageMediaId, type ImageAttachment } from "./image-types";
 
-const pendingFiles = new WeakMap<File, { requestId: string; prepared?: PreparedImage }>();
+const pendingFiles = new WeakMap<File, { requests: Map<string, string>; prepared?: PreparedImage }>();
+
+function imageRequestId(requests: Map<string, string>, engineIds?: string[], source?: string) {
+  const key = JSON.stringify([source, ...[...new Set(engineIds)].sort()]);
+  const id = requests.get(key) ?? createClientId();
+  requests.set(key, id);
+  return id;
+}
 const legacyFiles = new Map<string, File>();
 const legacyRequests = new Map<string, string>();
 
@@ -20,21 +27,32 @@ async function sendImage(body: object, signal: AbortSignal): Promise<ImageAttach
   return { id: image.id, name: image.name, bytes: image.bytes, width: image.width, height: image.height };
 }
 
-export async function uploadImage(file: File, signal: AbortSignal): Promise<ImageAttachment> {
+export async function uploadImage(file: File, signal: AbortSignal, engineIds?: string[]): Promise<ImageAttachment> {
   let pending = pendingFiles.get(file);
-  if (!pending) { pending = { requestId: createClientId() }; pendingFiles.set(file, pending); }
+  if (!pending) { pending = { requests: new Map() }; pendingFiles.set(file, pending); }
   pending.prepared ??= await prepareUploadedImage(file);
   signal.throwIfAborted();
-  return sendImage({ requestId: pending.requestId, dataUrl: pending.prepared.dataUrl, name: pending.prepared.name }, signal);
+  const normalizedEngineIds = engineIds?.filter(Boolean);
+  return sendImage({
+    requestId: imageRequestId(pending.requests, normalizedEngineIds),
+    dataUrl: pending.prepared.dataUrl,
+    name: pending.prepared.name,
+    ...(normalizedEngineIds?.length ? { engineIds: [...new Set(normalizedEngineIds)] } : {})
+  }, signal);
 }
 
-export async function importLegacyImage(imageUrl: string, signal: AbortSignal): Promise<ImageAttachment> {
+export async function importLegacyImage(imageUrl: string, signal: AbortSignal, engineIds?: string[]): Promise<ImageAttachment> {
+  const normalizedEngineIds = engineIds?.filter(Boolean);
   const url = new URL(imageUrl, window.location.origin);
   if (url.protocol !== "data:" && url.origin !== window.location.origin) {
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new Error("The original image URL is invalid.");
-    let requestId = legacyRequests.get(imageUrl);
-    if (!requestId) { requestId = createClientId(); legacyRequests.set(imageUrl, requestId); }
-    return sendImage({ requestId, sourceUrl: url.href, name: "original-image" }, signal);
+    const requestId = imageRequestId(legacyRequests, normalizedEngineIds, url.href);
+    return sendImage({
+      requestId,
+      sourceUrl: url.href,
+      name: "original-image",
+      ...(normalizedEngineIds?.length ? { engineIds: [...new Set(normalizedEngineIds)] } : {})
+    }, signal);
   }
   if (url.protocol !== "data:" && !/^\/api\/posts\/[a-f0-9-]{36}\/image$/.test(url.pathname)) {
     throw new Error("The original image URL is invalid.");
@@ -49,5 +67,5 @@ export async function importLegacyImage(imageUrl: string, signal: AbortSignal): 
     legacyFiles.clear();
     legacyFiles.set(imageUrl, file);
   }
-  return uploadImage(file, signal);
+  return uploadImage(file, signal, normalizedEngineIds);
 }

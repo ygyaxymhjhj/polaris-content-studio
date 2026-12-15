@@ -1,26 +1,19 @@
 // Isolated manual-post regression: synthetic storage and Postiz, real media validation with sharp.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, beforeEach, test } from "node:test";
-import typescript from "typescript";
 import sharp from "sharp";
+
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
 
 const nativeRequire = createRequire(import.meta.url);
 const { NextResponse } = nativeRequire("next/server");
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 
 function loadModule(relativePath, dependencies = {}) {
-  const sourcePath = new URL(relativePath, import.meta.url);
-  const { outputText } = typescript.transpileModule(readFileSync(sourcePath, "utf8"), {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true }
-  });
-  const compiledModule = { exports: {} };
-  new Function("require", "module", "exports", outputText)(
-    dependency => dependencies[dependency] ?? (["./image-types", "@/lib/image-types"].includes(dependency) ? loadModule("../src/lib/image-types.ts") : nativeRequire(dependency)),
-    compiledModule,
-    compiledModule.exports
-  );
-  return compiledModule.exports;
+  return loadTsModule(relativePath, dependencies, scriptsDir);
 }
 
 /* ------------------------------------------------------------------ *
@@ -212,7 +205,8 @@ const route = loadModule("../src/app/api/posts/route.ts", {
   "@/lib/social-accounts": {
     listSocialAccounts: async () => new Map([[integrationId, { integrationId, provider: "x", accountName: "Owned Account",
       assignedUsers: [{ id: memberUser.id, name: "Manual Author" }], origin: "connect" }]]),
-    isAccountAssignedTo: (account, userId) => Boolean(account?.assignedUsers?.some(user => user.id === userId))
+    isAccountAssignedTo: (account, userId) => Boolean(account?.assignedUsers?.some(user => user.id === userId)),
+    findDuplicateTargetConflict: () => null
   }
 });
 

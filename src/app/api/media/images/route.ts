@@ -8,7 +8,8 @@ import { isSameOrigin } from "@/lib/same-origin";
 import { readBoundedJson } from "@/lib/request-body";
 import { MAX_POST_IMAGE_DATA_URL_LENGTH, validatePostImage } from "@/lib/post-media";
 import { findImageRequest, imageAttachment, recordImageUpload } from "@/lib/image-uploads";
-import { uploadImageToPostiz, getTrustedPostizMediaUrl } from "@/lib/postiz";
+import { getDefaultMediaEngine, getPublishingEngine } from "@/lib/publishing-engines/registry";
+import { ENGINE_ID_PATTERN, type PublishingEngineAdapter } from "@/lib/publishing-engines/types";
 import { requestPublicPage } from "@/lib/article-collector";
 
 export const runtime = "nodejs";
@@ -17,7 +18,8 @@ const schema = z.object({
   requestId: z.string().uuid(),
   dataUrl: z.string().max(MAX_POST_IMAGE_DATA_URL_LENGTH).optional(),
   sourceUrl: z.string().url().max(4096).optional(),
-  name: z.string().max(255).optional()
+  name: z.string().max(255).optional(),
+  engineIds: z.array(z.string().regex(ENGINE_ID_PATTERN)).max(10).optional()
 }).strict().refine(value => Boolean(value.dataUrl) !== Boolean(value.sourceUrl));
 // ponytail: one upload per owner per process; use distributed limits if replicas are introduced.
 const uploadingOwners = new Set<string>();
@@ -55,11 +57,24 @@ export async function POST(request: NextRequest) {
   try {
     const requestId = parsed.data.requestId.toLowerCase();
     // Fingerprint the request, not downloaded bytes: a completed import replays even if its source expires.
-    const checksum = createHash("sha256").update(JSON.stringify([parsed.data.dataUrl ?? null, parsed.data.sourceUrl ?? null, parsed.data.name ?? null])).digest("hex");
+    const requestedIds = [...new Set(parsed.data.engineIds)];
+    const fingerprint = [parsed.data.dataUrl ?? null, parsed.data.sourceUrl ?? null, parsed.data.name ?? null];
+    const checksum = createHash("sha256").update(JSON.stringify([...fingerprint, ...requestedIds.slice().sort()])).digest("hex");
     const existing = await findImageRequest(ownerUserId, requestId);
     if (existing) {
       if (existing.checksum !== checksum) return failure("The image upload request has changed.", "REQUEST_CONFLICT", 409);
       return NextResponse.json({ image: imageAttachment(existing) }, { headers: { "Cache-Control": "no-store" } });
+    }
+    const targetAdapters: PublishingEngineAdapter[] = [];
+    for (const engineId of requestedIds) {
+      const adapter = getPublishingEngine(engineId);
+      if (!adapter) return failure("The requested publishing engine is unavailable.", "INVALID_ENGINE", 400);
+      targetAdapters.push(adapter);
+    }
+    if (!requestedIds.length) {
+      const adapter = getDefaultMediaEngine();
+      if (!adapter) return failure("No publishing engine is configured.", "ENGINE_UNAVAILABLE", 503);
+      targetAdapters.push(adapter);
     }
     request.signal.throwIfAborted();
     const dataUrl = parsed.data.dataUrl ?? await importPublicImage(parsed.data.sourceUrl!, request.signal);
@@ -68,14 +83,26 @@ export async function POST(request: NextRequest) {
     if (!validated.ok) return failure(validated.error, "INVALID_IMAGE", 400);
     request.signal.throwIfAborted();
     const image = validated.image;
-    const media = await uploadImageToPostiz(image.dataUrl, request.signal);
-    if (request.signal.aborted && !media) return failure("Image upload was cancelled.", "UPLOAD_CANCELLED", 400);
-    if (!media) return failure("Could not upload this image. Please try again.", "IMAGE_UPLOAD_FAILED", 502);
+    const receipts = [];
+    for (const adapter of targetAdapters) {
+      request.signal.throwIfAborted();
+      const media = await adapter.uploadImage(image.dataUrl, request.signal);
+      if (!media) {
+        request.signal.throwIfAborted();
+        return failure("Could not upload this image. Please try again.", "IMAGE_UPLOAD_FAILED", 502);
+      }
+      receipts.push({
+        engineId: adapter.id,
+        externalMediaId: media.externalMediaId,
+        externalUrl: adapter.getTrustedMediaUrl(media.externalUrl),
+        expiresAt: media.expiresAt ?? null
+      });
+    }
     const stored = await recordImageUpload({
-      ownerUserId, requestId, checksum, postizMediaId: media.id, postizPath: getTrustedPostizMediaUrl(media.path),
+      ownerUserId, requestId, checksum,
       name: image.filename, bytes: Buffer.from(image.dataUrl.split(",")[1], "base64").byteLength,
       width: image.width, height: image.height, thumbnailDataUrl: image.thumbnailDataUrl
-    });
+    }, receipts);
     return NextResponse.json({ image: imageAttachment(stored) }, { status: 201, headers: { "Cache-Control": "no-store" } });
   } catch {
     if (request.signal.aborted) return failure("Image upload was cancelled.", "UPLOAD_CANCELLED", 400);

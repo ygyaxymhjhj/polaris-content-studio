@@ -1,4 +1,30 @@
-import type { SocialPlatform } from "./types";
+import type { PublishingEngineType, SocialPlatform } from "./types";
+
+export const DEFAULT_YOUTUBE_CATEGORY_ID = "22";
+
+export const YOUTUBE_CATEGORIES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "1", label: "Film & Animation" },
+  { id: "2", label: "Autos & Vehicles" },
+  { id: "10", label: "Music" },
+  { id: "15", label: "Pets & Animals" },
+  { id: "17", label: "Sports" },
+  { id: "19", label: "Travel & Events" },
+  { id: "20", label: "Gaming" },
+  { id: "22", label: "People & Blogs" },
+  { id: "23", label: "Comedy" },
+  { id: "24", label: "Entertainment" },
+  { id: "25", label: "News & Politics" },
+  { id: "26", label: "Howto & Style" },
+  { id: "27", label: "Education" },
+  { id: "28", label: "Science & Technology" },
+  { id: "29", label: "Nonprofits & Activism" }
+];
+
+const YOUTUBE_CATEGORY_ID_SET = new Set(YOUTUBE_CATEGORIES.map((category) => category.id));
+
+export function isValidYoutubeCategoryId(value: string | null | undefined): value is string {
+  return typeof value === "string" && YOUTUBE_CATEGORY_ID_SET.has(value.trim());
+}
 
 /**
  * Client-safe types for manual posts. Kept out of the storage layer so browser components can
@@ -28,8 +54,12 @@ export type ManualPostStatus = typeof MANUAL_POST_STATUSES[number];
 
 export interface PostTarget {
   integrationId: string;
+  engineId?: string;
+  engineType?: PublishingEngineType;
+  engineLabel?: string;
   platform: string;
   accountName: string;
+  requiresReminder?: boolean;
   status: PostTargetStatus;
   /** Post version that was handed to Postiz; 0 while nothing has been submitted. */
   snapshotVersion: number;
@@ -90,6 +120,8 @@ export interface ManualPostDetail {
   imageMediaIds?: string[];
   /** Owner-bound upload reference; preview through /api/media/uploads/:id. */
   videoMediaId?: string | null;
+  /** Optional YouTube category ID (used by engines such as Buffer that require a category on create). */
+  youtubeCategoryId?: string | null;
   publishMode: PostPublishMode;
   /** ISO UTC publish time; set only while publishMode is "schedule". */
   scheduledAt: string | null;
@@ -221,7 +253,12 @@ export const PLATFORM_POST_RULES: Record<SocialPlatform, { maxCharacters: number
 };
 
 export function platformRuleFor(platform: string): { maxCharacters: number; requiresImage: boolean } | null {
-  return isSupportedPlatform(platform) ? PLATFORM_POST_RULES[platform] : null;
+  const lowered = platform.trim().toLowerCase();
+  const normalized = lowered === "twitter" ? "x"
+    : lowered === "linkedin-page" ? "linkedin"
+      : lowered === "instagram-standalone" ? "instagram"
+        : lowered;
+  return isSupportedPlatform(normalized) ? PLATFORM_POST_RULES[normalized] : null;
 }
 
 export function tiktokPostError(title: string | undefined, content: string, hasVideo: boolean): string {

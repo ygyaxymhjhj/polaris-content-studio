@@ -1,9 +1,11 @@
 import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, open, opendir, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, opendir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
-import { uploadVideoFileToPostiz } from "./postiz";
+import { recordMediaEngineUpload } from "./media-engine-uploads";
+import { getDefaultMediaEngine, getPublishingEngine } from "./publishing-engines/registry";
+import { ENGINE_ID_PATTERN, type PublishingEngineAdapter } from "./publishing-engines/types";
 import { isVideoAttachment, isVideoMediaId, isVideoProcessingResponse, type VideoAttachment, type VideoProcessingJob } from "./video-types";
 import { getVideoUpload, getVideoUploadByRequest, recordVideoUpload, VideoUploadRequestConflictError, withVideoUploadConnection } from "./video-uploads";
 import { VideoUploadError } from "./video-validation";
@@ -42,7 +44,7 @@ function spoolPaths(jobId: string) {
   if (!isVideoMediaId(jobId)) throw new Error("Invalid video processing identifier.");
   const root = resolve(process.env.VIDEO_PROCESSING_DIRECTORY?.trim() || join(process.cwd(), ".data", "video-processing"));
   const directory = join(root, jobId.toLowerCase());
-  return { root, directory, partPath: join(directory, "input.part"), inputPath: join(directory, "input.mp4"), outputPath: join(directory, "output.mp4") };
+  return { root, directory, partPath: join(directory, "input.part"), inputPath: join(directory, "input.mp4"), outputPath: join(directory, "output.mp4"), targetsPath: join(directory, "targets.json") };
 }
 
 async function ensureSpoolRoot(root: string): Promise<void> {
@@ -107,7 +109,7 @@ export function getVideoProcessingRequest(ownerUserId: string, requestId: string
 }
 
 export async function registerVideoProcessingJob(input: {
-  id: string; ownerUserId: string; requestId: string; checksum: string; bytes: number; name: string;
+  id: string; ownerUserId: string; requestId: string; checksum: string; bytes: number; name: string; targetEngineIds?: string[];
 }, signal: AbortSignal): Promise<{ job: VideoProcessingJob } | { video: VideoAttachment }> {
   let inputMayBeReferenced = false;
   let commitAttempted = false;
@@ -137,6 +139,8 @@ export async function registerVideoProcessingJob(input: {
         if (Number(counts[0].total) >= 8 || Number(counts[0].ownerTotal) >= 1) {
           throw new VideoUploadError("Another video is being processed. Wait for it to finish and try again.", "UPLOAD_BUSY", 429);
         }
+        const targets = input.targetEngineIds === undefined ? [] : input.targetEngineIds;
+        await writeFile(spoolPaths(input.id).targetsPath, JSON.stringify(targets), { mode: 0o600, flag: "wx", flush: true });
         // A lost socket after INSERT/COMMIT is not evidence of rollback. Preserve this input for reconciliation.
         inputMayBeReferenced = true;
         await connection.execute(sql(`INSERT INTO video_processing_jobs
@@ -279,6 +283,19 @@ async function reconcileInterrupted(): Promise<void> {
   }, storageSignal());
 }
 
+async function readVideoTargets(path: string): Promise<PublishingEngineAdapter[]> {
+  // A missing legacy file is indistinguishable from lost explicit targets. Only [] selects the default.
+  const targets: unknown = JSON.parse(await readFile(path, { encoding: "utf8", flag: constants.O_RDONLY | constants.O_NOFOLLOW }));
+  if (!Array.isArray(targets) || targets.length > 10 || targets.some(id => typeof id !== "string" || !ENGINE_ID_PATTERN.test(id))) {
+    throw new Error("Invalid video targets.");
+  }
+  const adapters = targets.length ? [...new Set(targets)].map(getPublishingEngine) : [getDefaultMediaEngine()];
+  return adapters.map(adapter => {
+    if (!adapter) throw new Error("Video target is unavailable.");
+    return adapter;
+  });
+}
+
 async function processJob(job: JobRow): Promise<void> {
   const cancellation = new AbortController();
   state.active.set(job.id, cancellation);
@@ -311,6 +328,7 @@ async function processJob(job: JobRow): Promise<void> {
     }, signal);
     await verifyInput(job, signal);
     const paths = spoolPaths(job.id);
+    const targetAdapters = await readVideoTargets(paths.targetsPath);
     const prepared = await prepareCompatibleVideo(paths.inputPath, paths.outputPath, signal, () => changePhase(job, "converting", signal));
     signal.throwIfAborted();
     if (prepared.filePath !== paths.inputPath && prepared.filePath !== paths.outputPath) throw new Error("Invalid prepared video.");
@@ -319,7 +337,27 @@ async function processJob(job: JobRow): Promise<void> {
       || !isVideoAttachment({ id: job.id, name: job.filename, bytes: prepared.bytes, ...prepared.metadata })) throw new Error("Invalid prepared video.");
     await chmod(prepared.filePath, 0o600);
     await changePhase(job, "saving", signal);
-    const uploaded = await uploadVideoFileToPostiz(prepared.filePath, signal);
+    const uploadedReceipts: Array<{ engineId: string; id: string; path: string; expiresAt: string | null }> = [];
+    let lastError: unknown;
+    for (const adapter of targetAdapters) {
+      signal.throwIfAborted();
+      try {
+        const uploaded = await adapter.uploadVideoFile(prepared.filePath, signal);
+        uploadedReceipts.push({
+          engineId: adapter.id,
+          id: uploaded.externalMediaId,
+          path: adapter.getTrustedMediaUrl(uploaded.externalUrl),
+          expiresAt: uploaded.expiresAt ?? null
+        });
+      } catch (uploadError) {
+        lastError = uploadError;
+        if (signal.aborted) throw uploadError;
+      }
+    }
+    if (!uploadedReceipts.length) {
+      throw lastError instanceof Error ? lastError : new Error("The video could not be stored in any publishing engine.");
+    }
+    const uploaded = uploadedReceipts[0];
     signal.throwIfAborted();
     // The row lock fences BOTH receipt insertion and success. DELETE must take this same lock.
     await withVideoUploadConnection(async connection => {
@@ -333,6 +371,17 @@ async function processJob(job: JobRow): Promise<void> {
         signal.throwIfAborted();
         const recorded = await recordVideoUpload({ ownerUserId: job.owner_user_id, requestId: job.request_id, checksum: job.checksum,
           name: job.filename, bytes: prepared.bytes, ...prepared.metadata, postizMediaId: uploaded.id, postizPath: uploaded.path }, connection);
+        for (const receipt of uploadedReceipts) {
+          await recordMediaEngineUpload({
+            mediaKind: "video",
+            mediaId: recorded.video.id,
+            engineId: receipt.engineId,
+            ownerUserId: job.owner_user_id,
+            externalMediaId: receipt.id,
+            externalUrl: receipt.path,
+            expiresAt: receipt.expiresAt
+          }, connection);
+        }
         const [completed] = await connection.execute<ResultSetHeader>(sql(`UPDATE video_processing_jobs SET state='succeeded', phase='saving', video_media_id=?,
           error_code=NULL, error=NULL, updated_at=? WHERE id=? AND state='running' AND lease_token=? AND lease_expires_at>?`),
         [recorded.video.id, utc(), job.id, job.lease_token, utc()]);

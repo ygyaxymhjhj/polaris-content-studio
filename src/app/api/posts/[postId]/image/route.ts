@@ -31,6 +31,12 @@ export async function GET(request: NextRequest, context: { params: Promise<{ pos
     const stored = attachment === null ? await getPostImage(auth.user.id, postId, size)
       : await getSubmittedAttachment(postId, version, attachment, size === "thumb");
     if (!stored) return missing();
+    if ("trustedUrl" in stored && typeof stored.trustedUrl === "string") {
+      const response = NextResponse.redirect(stored.trustedUrl, 307);
+      response.headers.set("Cache-Control", "private, no-store");
+      response.headers.set("Referrer-Policy", "no-referrer");
+      return response;
+    }
     if ("path" in stored && typeof stored.path === "string") {
       const response = NextResponse.redirect(getTrustedPostizMediaUrl(stored.path), 307);
       response.headers.set("Cache-Control", "private, no-store");

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser, unauthorized } from "@/lib/auth";
 import { databaseConfigured } from "@/lib/project-db";
-import { getTrustedPostizMediaUrl } from "@/lib/postiz";
+import { resolvePreviewUrlForMedia } from "@/lib/media-engine-uploads";
 import { isVideoMediaId } from "@/lib/video-types";
 import { getVideoUpload } from "@/lib/video-uploads";
 
@@ -21,7 +21,8 @@ export async function GET(_request: NextRequest, context: { params: Promise<{ me
     // Administrators do not bypass media ownership. The URL is never accepted from query parameters.
     const video = await getVideoUpload(auth.user.id, mediaId.toLowerCase());
     if (!video) return failure("Video not found.", "NOT_FOUND", 404);
-    const response = NextResponse.redirect(getTrustedPostizMediaUrl(video.postizPath), 307);
+    const previewUrl = await resolvePreviewUrlForMedia(auth.user.id, "video", video.id, { postizPath: video.postizPath });
+    const response = NextResponse.redirect(previewUrl, 307);
     response.headers.set("Cache-Control", "no-store");
     response.headers.set("Referrer-Policy", "no-referrer");
     return response;

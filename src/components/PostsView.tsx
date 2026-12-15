@@ -19,7 +19,7 @@ import { useTranslation } from "@/lib/i18n";
 import AdminPublishHistory from "@/components/AdminPublishHistory";
 import SubmittedPostView from "@/components/SubmittedPostView";
 import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
-import { getSocialAccountIdentifiers } from "@/lib/social-account-platform";
+import { getSocialAccountIdentifiers, normalizeSocialPlatform } from "@/lib/social-account-platform";
 import {
   POST_STATUS_LABEL,
   formatPostTimestamp,
@@ -49,9 +49,10 @@ const withinOptions = [
 
 function PlatformMarks({ platforms }: { platforms: string[] }) {
   if (!platforms.length) return null;
+  const normalized = [...new Set(platforms.map((platform) => normalizeSocialPlatform(platform) ?? platform))];
   return (
     <span className="posts-platform-marks">
-      {platforms.map((platform) => {
+      {normalized.map((platform) => {
         const meta = PLATFORM_META[platform as Platform];
         return (
           <span
@@ -264,13 +265,13 @@ function PostsList({ accounts, accountsLoading, accountsError, onOpenPost, onNew
     setPlatform(nextPlatform);
     if (nextPlatform && account) {
       const identifiers = getSocialAccountIdentifiers(nextPlatform);
-      if (!accounts.some(option => option.id === account && identifiers.includes(option.identifier))) setAccount("");
+      if (!accounts.some(option => option.id === account && (identifiers.includes(option.identifier) || option.platform === nextPlatform))) setAccount("");
     }
   }
 
   const platformAccounts = useMemo(() => {
     const identifiers = getSocialAccountIdentifiers(platform);
-    return accounts.filter(option => !platform || identifiers.includes(option.identifier))
+    return accounts.filter(option => !platform || identifiers.includes(option.identifier) || option.platform === platform)
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [accounts, platform]);
   const platformOptions = filterOptions?.platform === platform ? filterOptions : null;

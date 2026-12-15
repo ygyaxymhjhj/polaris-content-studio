@@ -9,7 +9,6 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
-import typescript from "typescript";
 import sharp from "sharp";
 
 const nativeRequire = createRequire(import.meta.url);
@@ -27,16 +26,13 @@ process.env = {
 globalThis.fetch = async () => { throw new Error("Unexpected network request: live access is forbidden in this test."); };
 after(() => { process.env = originalEnvironment; globalThis.fetch = originalFetch; });
 
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
+
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 function loadModule(relativePath, dependencies = {}) {
-  const source = readFileSync(new URL(relativePath, import.meta.url), "utf8");
-  const { outputText } = typescript.transpileModule(source, {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true }
-  });
-  const compiled = { exports: {} };
-  new Function("require", "module", "exports", outputText)(
-    dependency => dependencies[dependency] ?? (["./image-types", "@/lib/image-types"].includes(dependency) ? loadModule("../src/lib/image-types.ts") : nativeRequire(dependency)), compiled, compiled.exports
-  );
-  return compiled.exports;
+  return loadTsModule(relativePath, dependencies, scriptsDir);
 }
 
 const videoTypes = loadModule("../src/lib/video-types.ts");
@@ -72,6 +68,10 @@ function createStorageHarness() {
         return [{ affectedRows: 1 }];
       }
       assert.match(statement, /^\s*SELECT/);
+      if (statement.includes("FROM media_engine_uploads")) {
+        assert.equal(parameters[1], "video");
+        return [[]];
+      }
       assert.match(statement, /WHERE owner_user_id = \?/);
       if (harness.failSelect) throw Object.assign(new Error("synthetic-video-secret /private/tmp/missing-table"), { code: "ER_NO_SUCH_TABLE" });
       const [ownerUserId, ...identifiers] = parameters;
@@ -111,7 +111,10 @@ function createRouteHarness() {
       currentUser: async () => harness.user ? { user: harness.user } : null,
       unauthorized: () => NextResponse.json({ error: "Sign in to continue.", code: "UNAUTHORIZED" }, { status: 401 })
     },
-    "@/lib/project-db": { databaseConfigured: () => harness.configured },
+    "@/lib/project-db": { databaseConfigured: () => harness.configured, database: () => harness.connection },
+    "@/lib/publishing-engines/registry": {
+      listConfiguredEngines: () => harness.postizConfigured ? Array.from({ length: 11 }, (_, i) => ({ id: i ? `engine-${i}` : "postiz-default" })) : []
+    },
     "@/lib/same-origin": loadModule("../src/lib/same-origin.ts"),
     "@/lib/video-types": videoTypes,
     "@/lib/video-uploads": harness.storage,
@@ -198,6 +201,16 @@ function makeRequest(body = new Uint8Array([1, 2, 3]), options = {}) {
     }, body
   });
 }
+
+test("invalid video targets fail before receiving bytes", async () => {
+  const harness = createRouteHarness();
+  const tooMany = ["postiz-default", ...Array.from({ length: 10 }, (_, i) => `engine-${i + 1}`)].join(",");
+  for (const targets of ["", "missing", "postiz-default,missing", "postiz-default,", "bad!", tooMany]) {
+    const response = await harness.route.POST(makeRequest(undefined, { headers: { "x-target-engine-ids": targets } }));
+    assert.equal(response.status, 400, targets);
+  }
+  assert.equal(harness.temporaryFiles.length, 0);
+});
 
 function sizedStream(size) {
   let remaining = size;

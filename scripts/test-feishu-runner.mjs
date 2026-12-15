@@ -90,13 +90,14 @@ test("runner timeout also covers a stalled response body", async () => {
   }), /Worker request timed out/);
 });
 
-const failurePostIndex = { INDEX_NAME: "social_notification_failure_post", NON_UNIQUE: 0, SEQ_IN_INDEX: 1, COLUMN_NAME: "failure_postiz_post_id", SUB_PART: null };
+const failurePostIndex = { INDEX_NAME: "social_notification_failure_post", NON_UNIQUE: 0, SEQ_IN_INDEX: 2, COLUMN_NAME: "failure_postiz_post_id", SUB_PART: null };
+const failureEngineIndex = { ...failurePostIndex, SEQ_IN_INDEX: 1, COLUMN_NAME: "failure_engine_id" };
 
 function createPreflightConnection({ enabled = false, missingColumn = false, missingGrant = false, enumOverrides = {}, indexRows } = {}) {
   const columnsByTable = {
     workspace_feishu_config: "id enabled notify_drafts notify_published notify_rejected notify_publish_failed encrypted_credentials version updated_by updated_at last_test_at last_test_ok last_test_error last_worker_at last_delivery_error",
     social_post_tracking: "publish_audit_id postiz_post_id state review_status save_action rejected_detected_at notify_rejected notify_publish_failed release_url postiz_publish_date confirmed_at submitted_at next_check_at last_checked_at check_attempts last_error notify_published config_version",
-    social_notification_outbox: "id publish_audit_id event_type event_time status attempts next_attempt_at lease_token lease_expires_at sent_at last_error config_version payload failure_postiz_post_id"
+    social_notification_outbox: "id publish_audit_id event_type event_time status attempts next_attempt_at lease_token lease_expires_at sent_at last_error config_version payload failure_engine_id failure_postiz_post_id"
   };
   const enumTypes = {
     review_status: "enum('unknown','pending','rejected')",
@@ -118,7 +119,7 @@ function createPreflightConnection({ enabled = false, missingColumn = false, mis
         assert.deepEqual(parameters, ["polaris_content_studio", "social_notification_outbox"]);
         return [indexRows ?? [...["publish_audit_id", "event_type"].map((columnName, index) => ({
           INDEX_NAME: "social_notification_event", NON_UNIQUE: 0, SEQ_IN_INDEX: index + 1, COLUMN_NAME: columnName, SUB_PART: null
-        })), failurePostIndex]];
+        })), failureEngineIndex, failurePostIndex]];
       }
       assert.equal(sql, "SELECT enabled FROM workspace_feishu_config WHERE id=?");
       return [[{ enabled: Number(enabled) }]];
@@ -159,7 +160,11 @@ test("preflight requires the complete audit/event unique key, not a nonunique or
     uniqueIndex.map(column => ({ ...column, SUB_PART: 5 })), [...uniqueIndex, { ...uniqueIndex[0], COLUMN_NAME: "status", SEQ_IN_INDEX: 3 }]]) {
     await assert.rejects(checkFeishuNotifications(createPreflightConnection({ indexRows }), { environment: {} }), /audit\/event unique index/);
   }
-  for (const indexRows of [uniqueIndex, [...uniqueIndex, { ...failurePostIndex, SUB_PART: 5 }], [...uniqueIndex, { ...failurePostIndex, NON_UNIQUE: 1 }]]) {
+  const legacy = { ...failurePostIndex, INDEX_NAME: "legacy", SEQ_IN_INDEX: 1 };
+  await assert.rejects(checkFeishuNotifications(createPreflightConnection({
+    indexRows: [...uniqueIndex, failureEngineIndex, failurePostIndex, legacy]
+  }), { environment: {} }), /cross-engine unique index/);
+  for (const indexRows of [uniqueIndex, [...uniqueIndex, legacy], [...uniqueIndex, failureEngineIndex, { ...failurePostIndex, SUB_PART: 5 }], [...uniqueIndex, failureEngineIndex, { ...failurePostIndex, NON_UNIQUE: 1 }]]) {
     await assert.rejects(checkFeishuNotifications(createPreflightConnection({ indexRows }), { environment: {} }), /failure\/post unique index/);
   }
 });

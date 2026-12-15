@@ -1,20 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import typescript from "typescript";
+
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadTsModule } from "./_ts-loader.mjs";
 
 const nativeRequire = createRequire(import.meta.url);
 const { NextRequest, NextResponse } = nativeRequire("next/server");
+const scriptsDir = dirname(fileURLToPath(import.meta.url));
 function loadModule(path, dependencies = {}) {
-  const { outputText } = typescript.transpileModule(readFileSync(new URL(path, import.meta.url), "utf8"), {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true }
-  });
-  const compiled = { exports: {} };
-  new Function("require", "module", "exports", outputText)(name => dependencies[name] ?? (["./image-types", "@/lib/image-types"].includes(name) ? loadModule("../src/lib/image-types.ts") : nativeRequire(name)), compiled, compiled.exports);
-  return compiled.exports;
+  return loadTsModule(path, dependencies, scriptsDir);
 }
 
 const postId = "11111111-1111-4111-8111-111111111111";
@@ -69,26 +67,28 @@ function createHarness() {
     CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, disabled INTEGER, display_name TEXT);
     CREATE TABLE projects (id TEXT PRIMARY KEY, owner_hash TEXT, name TEXT, snapshot TEXT, version INTEGER DEFAULT 1, updated_at TEXT);
     CREATE TABLE posts (id TEXT PRIMARY KEY, owner_user_id TEXT, title TEXT, content TEXT, image_data TEXT,
-      image_thumb TEXT, image_name TEXT, image_width INTEGER, image_height INTEGER, version INTEGER, created_at TEXT, updated_at TEXT, video_media_id TEXT, image_media_ids TEXT, publish_mode TEXT DEFAULT 'draft', scheduled_at TEXT);
+      image_thumb TEXT, image_name TEXT, image_width INTEGER, image_height INTEGER, version INTEGER, created_at TEXT, updated_at TEXT, video_media_id TEXT, image_media_ids TEXT, youtube_category_id TEXT DEFAULT NULL, publish_mode TEXT DEFAULT 'draft', scheduled_at TEXT);
+    CREATE TABLE media_engine_uploads (media_kind TEXT, media_id TEXT, engine_id TEXT, owner_user_id TEXT,
+      external_media_id TEXT, external_url TEXT, expires_at TEXT, PRIMARY KEY(media_kind, media_id, engine_id));
     CREATE TABLE video_uploads (id TEXT PRIMARY KEY, owner_user_id TEXT, request_id TEXT, checksum TEXT,
       postiz_media_id TEXT, postiz_path TEXT, filename TEXT, byte_size INTEGER, width INTEGER, height INTEGER, duration_seconds REAL);
     CREATE TABLE image_uploads (id TEXT PRIMARY KEY, owner_user_id TEXT, request_id TEXT, checksum TEXT,
       postiz_media_id TEXT, postiz_path TEXT, filename TEXT, byte_size INTEGER, width INTEGER, height INTEGER, thumbnail_data TEXT);
-    CREATE TABLE post_targets (id TEXT, post_id TEXT, integration_id TEXT, platform TEXT, account_name TEXT,
+    CREATE TABLE post_targets (id TEXT, post_id TEXT, integration_id TEXT, engine_id TEXT DEFAULT 'postiz-default', platform TEXT, account_name TEXT,
       status TEXT, snapshot_version INTEGER, attempt_id TEXT, attempt_started_at TEXT, postiz_post_id TEXT,
       audit_id TEXT, warning TEXT, error TEXT, submitted_at TEXT, created_at TEXT, updated_at TEXT, UNIQUE(post_id, integration_id));
     CREATE TABLE social_publishes (id TEXT PRIMARY KEY, project_id TEXT, asset_id TEXT, integration_id TEXT,
       published_by TEXT, postiz_post_id TEXT, created_at TEXT);
     CREATE TABLE social_post_tracking (publish_audit_id TEXT PRIMARY KEY, postiz_post_id TEXT, review_status TEXT,
-      state TEXT, save_action TEXT, postiz_publish_date TEXT, rejected_detected_at TEXT);
+      state TEXT, save_action TEXT, postiz_publish_date TEXT, rejected_detected_at TEXT, last_error_kind TEXT DEFAULT NULL);
     CREATE TABLE draft_submissions (id TEXT PRIMARY KEY, owner_user_id TEXT, kind TEXT, source_id TEXT,
       project_id TEXT, integration_id TEXT, attempt_id TEXT, request_key TEXT UNIQUE, fingerprint TEXT,
       active_key TEXT UNIQUE, snapshot TEXT, state TEXT, lease_token TEXT, lease_expires_at TEXT,
       audit_id TEXT, postiz_post_id TEXT, warning TEXT, error TEXT, created_at TEXT, updated_at TEXT, finished_at TEXT);
     INSERT INTO users VALUES ('owner','member',0,'Owner');
     INSERT INTO projects (id, owner_hash) VALUES ('${postId}','hash-owner');
-    INSERT INTO posts VALUES ('${postId}','owner','Title','Frozen text','data:image/png;base64,AAAA',NULL,NULL,NULL,NULL,4,'2020-01-01','2020-01-01',NULL,NULL,'draft',NULL);
-    INSERT INTO post_targets VALUES ('target','${postId}','account','x','Account','not_started',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2020-01-01','2020-01-01');
+    INSERT INTO posts VALUES ('${postId}','owner','Title','Frozen text','data:image/png;base64,AAAA',NULL,NULL,NULL,NULL,4,'2020-01-01','2020-01-01',NULL,NULL,NULL,'draft',NULL);
+    INSERT INTO post_targets VALUES ('target','${postId}','account','postiz-default','x','Account','not_started',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2020-01-01','2020-01-01');
   `);
   const harness = { sql, drafts: [], audits: [], accountOwner: "owner", liveDisabled: false, liveAccountMissing: false,
     draftResult: { success: true, postId: "upstream-one" }, auditFailure: false, failInsert: false,
@@ -107,8 +107,8 @@ function createHarness() {
       .replace(/GROUP_CONCAT\(DISTINCT t.platform ORDER BY t.platform\)/g, "GROUP_CONCAT(DISTINCT t.platform)")
       .replace(/CURRENT_TIMESTAMP\(3\)/g, "CURRENT_TIMESTAMP")
       .replace(/JSON_LENGTH\(/g, "json_array_length(")
-      .replace(/ON DUPLICATE KEY UPDATE platform=VALUES\(platform\), account_name=VALUES\(account_name\), updated_at=VALUES\(updated_at\)/g,
-        "ON CONFLICT(post_id, integration_id) DO UPDATE SET platform=excluded.platform, account_name=excluded.account_name, updated_at=excluded.updated_at");
+      .replace(/ON DUPLICATE KEY UPDATE engine_id=VALUES\(engine_id\), platform=VALUES\(platform\), account_name=VALUES\(account_name\), updated_at=VALUES\(updated_at\)/g,
+        "ON CONFLICT(post_id, integration_id) DO UPDATE SET engine_id=excluded.engine_id, platform=excluded.platform, account_name=excluded.account_name, updated_at=excluded.updated_at");
     if (portable.startsWith("UPDATE post_targets t JOIN posts")) {
       portable = portable.replace("UPDATE post_targets t JOIN posts p ON p.id = t.post_id", "UPDATE post_targets")
         .replace("p.owner_user_id = ?", "post_id IN (SELECT id FROM posts WHERE owner_user_id=?)")
@@ -179,7 +179,7 @@ function createHarness() {
     target: () => sql.prepare("SELECT * FROM post_targets").get(),
     rejectOriginal: () => sql.exec(`UPDATE post_targets SET status='accepted', audit_id='old-audit', postiz_post_id='old-upstream', submitted_at='2020-01-01 00:00:00.000';
       INSERT INTO social_publishes VALUES ('old-audit',NULL,'${postId}','account','owner','old-upstream','2020-01-01 00:00:00.000');
-      INSERT INTO social_post_tracking VALUES ('old-audit','old-upstream','rejected','DRAFT','pass',NULL,NULL);`)
+      INSERT INTO social_post_tracking VALUES ('old-audit','old-upstream','rejected','DRAFT','pass',NULL,NULL,NULL);`)
   });
 }
 

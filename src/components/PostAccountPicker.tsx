@@ -4,13 +4,15 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { ChevronDown, Loader2, Plus, X } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
 import { MAX_POST_TARGETS } from "@/lib/post-types";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
 import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
 
-export default function PostAccountPicker({ accounts, selectedIds, disabled, loading, onChange, onOpenAccounts }: {
+export default function PostAccountPicker({ accounts, selectedIds, disabled, loading, failedEngineIds, onChange, onOpenAccounts }: {
   accounts: SocialAccount[];
   selectedIds: string[];
   disabled: boolean;
   loading: boolean;
+  failedEngineIds?: ReadonlySet<string>;
   onChange: (integrationIds: string[]) => void;
   onOpenAccounts: () => void;
 }) {
@@ -75,17 +77,44 @@ export default function PostAccountPicker({ accounts, selectedIds, disabled, loa
       : [...selectedIds, integrationId]);
   }
 
+  const namePlatformCounts = new Map<string, number>();
+  for (const account of accounts) {
+    const plat = account.platform ?? normalizeSocialPlatform(account.identifier) ?? account.identifier.toLowerCase();
+    const key = `${plat}:${account.name.trim().toLowerCase()}`;
+    namePlatformCounts.set(key, (namePlatformCounts.get(key) ?? 0) + 1);
+  }
+  const selectedAccounts = selectedIds
+    .map((id) => accounts.find((candidate) => candidate.id === id))
+    .filter((candidate): candidate is SocialAccount => Boolean(candidate));
+
+  function hasDuplicateConflict(account: SocialAccount): boolean {
+    if (selectedIds.includes(account.id)) return false;
+    const accountPlatform = account.platform ?? normalizeSocialPlatform(account.identifier);
+    return selectedAccounts.some((selected) => {
+      if (account.accountGroupId && selected.accountGroupId && account.accountGroupId === selected.accountGroupId) return true;
+      const selectedPlatform = selected.platform ?? normalizeSocialPlatform(selected.identifier);
+      return Boolean(accountPlatform && selectedPlatform === accountPlatform && account.nativeAccountId && selected.nativeAccountId && account.nativeAccountId === selected.nativeAccountId);
+    });
+  }
+
+  function displayAccountName(account: SocialAccount): string {
+    const plat = account.platform ?? normalizeSocialPlatform(account.identifier) ?? account.identifier.toLowerCase();
+    const duplicateName = (namePlatformCounts.get(`${plat}:${account.name.trim().toLowerCase()}`) ?? 0) > 1;
+    return duplicateName && account.engineLabel ? `${account.name} (${account.engineLabel})` : account.name;
+  }
+
   return (
     <section className="post-platforms" aria-labelledby={`${panelId}-title`}>
       <h2 id={`${panelId}-title`}>{translate("Platforms")}</h2>
       <div className="post-platform-selection">
         {selectedIds.map(integrationId => {
           const account = accounts.find(candidate => candidate.id === integrationId);
-          const platform = account ? PLATFORM_META[account.identifier as Platform] : undefined;
+          const canonical = account ? (account.platform ?? normalizeSocialPlatform(account.identifier)) : null;
+          const platform = canonical ? PLATFORM_META[canonical as Platform] : undefined;
           return (
             <span className="post-account-chip" key={integrationId}>
               <span className="posts-platform-mark">{platform?.short || account?.identifier.slice(0, 2).toUpperCase() || "?"}</span>
-              <span>{account?.name || integrationId}</span>
+              <span>{account ? displayAccountName(account) : integrationId}</span>
               {!disabled && <button type="button" aria-label={`${translate("Remove account")}: ${account?.name || integrationId}`} onClick={() => toggleAccount(integrationId)}><X size={13} aria-hidden="true" /></button>}
             </span>
           );
@@ -118,14 +147,21 @@ export default function PostAccountPicker({ accounts, selectedIds, disabled, loa
             {loading && !accounts.length ? <p role="status"><Loader2 size={15} className="spin" aria-hidden="true" /> {translate("Loading accounts…")}</p>
               : accounts.length ? accounts.map(account => {
                 const selected = selectedIds.includes(account.id);
+                const canonical = account.platform ?? normalizeSocialPlatform(account.identifier);
+                const meta = canonical ? PLATFORM_META[canonical as Platform] : undefined;
+                const duplicateConflict = hasDuplicateConflict(account);
+                const engineOffline = Boolean(account.engineId && failedEngineIds?.has(account.engineId));
+                const optionDisabled = Boolean(account.disabled || engineOffline || duplicateConflict || (!selected && selectedIds.length >= MAX_POST_TARGETS));
                 return (
-                  <label key={account.id} className={`post-picker-account ${selected ? "selected" : ""} ${account.disabled ? "disabled" : ""}`}>
-                    <input type="checkbox" checked={selected} disabled={account.disabled || (!selected && selectedIds.length >= MAX_POST_TARGETS)} onChange={() => toggleAccount(account.id)} />
-                    <span className="post-picker-platform" aria-hidden="true">{PLATFORM_META[account.identifier as Platform]?.short || account.identifier.slice(0, 2).toUpperCase()}</span>
+                  <label key={account.id} className={`post-picker-account ${selected ? "selected" : ""} ${optionDisabled && !selected ? "disabled" : ""}`}>
+                    <input type="checkbox" checked={selected} disabled={optionDisabled} onChange={() => toggleAccount(account.id)} />
+                    <span className="post-picker-platform" aria-hidden="true">{meta?.short || account.identifier.slice(0, 2).toUpperCase()}</span>
                     <span className="post-editor-account-copy">
-                      <strong>{PLATFORM_META[account.identifier as Platform]?.label || account.identifier}</strong>
-                      <small>{account.name}</small>
-                      {account.disabled && <small>{translate("Needs reconnect in Postiz")}</small>}
+                      <strong>{meta?.label || account.identifier}</strong>
+                      <small>{displayAccountName(account)}</small>
+                      {account.disabled && <small>{translate(account.disabledReason || "Needs reconnect in Postiz")}</small>}
+                      {!account.disabled && engineOffline && <small>{translate("Publishing service temporarily unavailable")}</small>}
+                      {!account.disabled && !engineOffline && duplicateConflict && <small>{translate("Same social account already selected")}</small>}
                     </span>
                   </label>
                 );

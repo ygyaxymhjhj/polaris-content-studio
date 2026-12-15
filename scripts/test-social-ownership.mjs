@@ -3,19 +3,13 @@
 // node scripts/test-social-ownership.mjs
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import typescript from "typescript";
+import { loadTsModule } from "./_ts-loader.mjs";
 
 const nativeRequire = createRequire(import.meta.url);
 const { NextRequest, NextResponse } = nativeRequire("next/server");
 function loadModule(path, mocks = {}) {
-  const { outputText } = typescript.transpileModule(readFileSync(path, "utf8"), {
-    compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022, esModuleInterop: true, jsx: typescript.JsxEmit.ReactJSX }
-  });
-  const compiled = { exports: {} };
-  new Function("require", "module", "exports", outputText)(name => mocks[name] ?? nativeRequire(name), compiled, compiled.exports);
-  return compiled.exports;
+  return loadTsModule(path, mocks);
 }
 
 // Capture expected diagnostics from the channel and publish routes without hiding assertions.
@@ -63,17 +57,28 @@ function createFakeDatabase() {
       }
       if (text.startsWith("INSERT INTO social_accounts")) {
         let affectedRows = 0;
-        for (let i = 0; i < params.length; i += 3) {
-          const [integrationId, provider, accountName] = params.slice(i, i + 3);
+        const stride = text.includes("engine_id") ? 10 : 3;
+        for (let i = 0; i < params.length; i += stride) {
+          const slice = params.slice(i, i + stride);
+          const integrationId = slice[0];
+          const engineId = stride === 10 ? slice[1] : "postiz-default";
+          const externalAccountId = stride === 10 ? slice[2] : integrationId;
+          const provider = stride === 10 ? slice[3] : slice[1];
+          const platform = stride === 10 ? slice[4] : provider;
+          const rawProvider = stride === 10 ? slice[5] : provider;
+          const accountName = stride === 10 ? slice[6] : slice[2];
           const existing = state.accounts.get(integrationId);
           if (existing) {
             existing.provider = provider;
+            existing.platform = platform;
+            existing.raw_provider = rawProvider;
             existing.account_name = accountName;
             affectedRows += 2;
           } else {
             state.accounts.set(integrationId, {
-              integration_id: integrationId, provider, account_name: accountName,
-              assigned_by_user_id: null, origin: null
+              integration_id: integrationId, engine_id: engineId, external_account_id: externalAccountId,
+              provider, platform, raw_provider: rawProvider, account_name: accountName,
+              routing_enabled: 1, assigned_by_user_id: null, origin: null
             });
             affectedRows += 1;
           }
@@ -142,9 +147,12 @@ function createFakeDatabase() {
         return [{ affectedRows: 1 }];
       }
       if (text.startsWith("INSERT INTO social_connect_attempts")) {
-        const [stateHash, userId, provider, snapshotIds, returnView, expiresAt] = params;
+        const hasEngine = text.includes("engine_id");
+        const [stateHash, userId, engineId, provider, snapshotIds, returnView, expiresAt] = hasEngine
+          ? params
+          : [params[0], params[1], "postiz-default", params[2], params[3], params[4], params[5]];
         state.attempts.set(stateHash, {
-          state_hash: stateHash, user_id: userId, provider,
+          state_hash: stateHash, user_id: userId, engine_id: engineId, provider,
           snapshot_ids: snapshotIds, return_view: returnView, expires_at: expiresAt, consumed_at: null
         });
         return [{ affectedRows: 1 }];

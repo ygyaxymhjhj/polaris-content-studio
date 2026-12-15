@@ -1,18 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, ExternalLink, Link2, Plus, RefreshCw } from "lucide-react";
 import { useTranslation } from "@/lib/i18n";
-import { SOCIAL_PLATFORM_META as PLATFORM_META, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
+import { normalizeSocialPlatform } from "@/lib/social-account-platform";
+import { SOCIAL_PLATFORM_META as PLATFORM_META, type EngineHealth, type SocialPlatform as Platform, type SocialAccount } from "@/lib/types";
 
 type AssignableMember = { id: string; displayName: string; disabled: boolean };
 
 type Props = {
   accounts: SocialAccount[];
+  engines?: EngineHealth[];
   configured: boolean;
   uiUrl: string;
   loading: boolean;
   error: string;
+  partialError?: string;
   notice: string;
   syncedAt: string;
   isAdmin: boolean;
@@ -20,9 +23,9 @@ type Props = {
   onRefresh: () => Promise<void>;
 };
 
-export default function SocialAccountsView({ accounts, configured, uiUrl, loading, error, notice, syncedAt, isAdmin, onAddAccount, onRefresh }: Props) {
+export default function SocialAccountsView({ accounts, engines, configured, uiUrl, loading, error, partialError, notice, syncedAt, isAdmin, onAddAccount, onRefresh }: Props) {
   const translate = useTranslation();
-  const readyCount = accounts.filter(account => !account.disabled).length;
+  const [engineFilter, setEngineFilter] = useState<string>("all");
   const [members, setMembers] = useState<AssignableMember[]>([]);
   const [membersLoaded, setMembersLoaded] = useState(false);
   const [membersError, setMembersError] = useState(false);
@@ -30,6 +33,33 @@ export default function SocialAccountsView({ accounts, configured, uiUrl, loadin
   const assignmentFlight = useRef(false);
   const [pending, setPending] = useState<{ integrationId: string; userIds: string[] } | null>(null);
   const [assignError, setAssignError] = useState("");
+
+  const engineList = useMemo(() => engines ?? [], [engines]);
+  const showEngineControls = isAdmin && engineList.length > 1;
+  const filteredAccounts = useMemo(
+    () => (showEngineControls && engineFilter !== "all"
+      ? accounts.filter((account) => account.engineId === engineFilter)
+      : accounts),
+    [accounts, engineFilter, showEngineControls]
+  );
+  const readyCount = filteredAccounts.filter(account => !account.disabled).length;
+
+  // Detect duplicate name+platform across different engines so admins can group/set primary routes.
+  const duplicateKeys = useMemo(() => {
+    const enginesByKey = new Map<string, Set<string>>();
+    for (const account of accounts) {
+      const plat = account.platform ?? normalizeSocialPlatform(account.identifier) ?? account.identifier.toLowerCase();
+      const key = `${plat}:${account.name.trim().toLowerCase()}`;
+      const set = enginesByKey.get(key) ?? new Set<string>();
+      set.add(account.engineId || "postiz-default");
+      enginesByKey.set(key, set);
+    }
+    const keys = new Set<string>();
+    for (const [key, set] of enginesByKey) {
+      if (set.size > 1) keys.add(key);
+    }
+    return keys;
+  }, [accounts]);
 
   // The member list only feeds the administrator's assignment checkboxes; /api/auth/users is itself
   // administrator-gated, so a failed load pauses assignment instead of offering an empty list.
@@ -59,17 +89,16 @@ export default function SocialAccountsView({ accounts, configured, uiUrl, loadin
     ? pending.userIds
     : assignedUsers(account).map((user) => user.id);
 
-  const saveAssignments = useCallback(async (integrationId: string, userIds: string[]) => {
-    if (assignmentFlight.current || membersError) return;
+  const patchAccount = useCallback(async (integrationId: string, payload: Record<string, unknown>) => {
+    if (assignmentFlight.current) return;
     assignmentFlight.current = true;
     setAssigningId(integrationId);
-    setPending({ integrationId, userIds });
     setAssignError("");
     try {
       const response = await fetch(`/api/social/accounts/${encodeURIComponent(integrationId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userIds })
+        body: JSON.stringify(payload)
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || "Could not update the account assignment.");
@@ -81,12 +110,23 @@ export default function SocialAccountsView({ accounts, configured, uiUrl, loadin
       setPending(null);
       setAssigningId("");
     }
-  }, [membersError, onRefresh]);
+  }, [onRefresh]);
+
+  const saveAssignments = useCallback(async (integrationId: string, userIds: string[]) => {
+    if (assignmentFlight.current || membersError) return;
+    setPending({ integrationId, userIds });
+    await patchAccount(integrationId, { userIds });
+  }, [membersError, patchAccount]);
 
   const toggleAssignment = (account: SocialAccount, memberId: string) => {
     if (assignmentFlight.current) return;
     const current = assignedIds(account);
     void saveAssignments(account.id, current.includes(memberId) ? current.filter(id => id !== memberId) : [...current, memberId]);
+  };
+
+  const toggleRouting = (account: SocialAccount) => {
+    if (assignmentFlight.current) return;
+    void patchAccount(account.id, { routingEnabled: account.routingEnabled === false });
   };
 
   return (
@@ -108,23 +148,70 @@ export default function SocialAccountsView({ accounts, configured, uiUrl, loadin
       <div className="accounts-layout">
         <section className="panel accounts-panel" aria-labelledby="authorised-accounts-title" aria-busy={loading}>
           <div className="accounts-list-header">
-            <div><h2 id="authorised-accounts-title">{translate("Authorised accounts")}</h2><p>{accounts.length} {translate("connected")} / {readyCount} {translate("Ready")}</p></div>
+            <div><h2 id="authorised-accounts-title">{translate("Authorised accounts")}</h2><p>{filteredAccounts.length} {translate("connected")} / {readyCount} {translate("Ready")}</p></div>
             <button type="button" className="secondary-button" onClick={() => void onRefresh()} disabled={loading}><RefreshCw size={14} className={loading ? "spin" : undefined} /> {translate("Refresh accounts")}</button>
           </div>
+          {showEngineControls && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }} role="tablist" aria-label={translate("Filter by publishing service")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={engineFilter === "all"}
+                className={`small-button ${engineFilter === "all" ? "active" : ""}`}
+                onClick={() => setEngineFilter("all")}
+              >
+                {translate("All services")} ({accounts.length})
+              </button>
+              {engineList.map((engine) => (
+                <button
+                  key={engine.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={engineFilter === engine.id}
+                  className={`small-button ${engineFilter === engine.id ? "active" : ""}`}
+                  onClick={() => setEngineFilter(engine.id)}
+                >
+                  <span className={`accounts-service-dot ${engine.ok ? "" : "unavailable"}`} style={{ display: "inline-block", marginRight: 6 }} />
+                  {engine.label} ({engine.accountCount ?? 0})
+                </button>
+              ))}
+            </div>
+          )}
           {error && <div className="accounts-error" role="alert"><AlertTriangle size={16} /><span>{translate(error)}</span></div>}
+          {!error && partialError && <div className="accounts-error" role="status"><AlertTriangle size={16} /><span>{translate("Some publishing services are temporarily unavailable.")}</span></div>}
           {assignError && <div className="accounts-error" role="alert"><AlertTriangle size={16} /><span>{translate(assignError)}</span></div>}
 
           {loading && !accounts.length ? (
             <div className="accounts-loading" role="status"><div className="account-skeleton" /><div className="account-skeleton" /><span>{translate("Loading accounts...")}</span></div>
-          ) : accounts.length ? (
+          ) : filteredAccounts.length ? (
             <ul className="accounts-directory">
-              {accounts.map(account => {
-                const metadata = PLATFORM_META[account.identifier.toLowerCase() as Platform];
+              {filteredAccounts.map(account => {
+                const canonical = account.platform ?? normalizeSocialPlatform(account.identifier);
+                const metadata = canonical ? PLATFORM_META[canonical as Platform] : undefined;
                 const assigned = assignedUsers(account);
+                const accountEngine = engineList.find((engine) => engine.id === account.engineId);
+                const reconnectUrl = accountEngine?.uiUrl || uiUrl;
+                const dupKey = `${canonical ?? account.identifier.toLowerCase()}:${account.name.trim().toLowerCase()}`;
+                const hasCrossEngineDuplicate = isAdmin && duplicateKeys.has(dupKey);
+                const duplicatePeers = hasCrossEngineDuplicate
+                  ? accounts.filter((other) => other.id !== account.id
+                    && (other.platform ?? normalizeSocialPlatform(other.identifier) ?? other.identifier.toLowerCase()) === (canonical ?? account.identifier.toLowerCase())
+                    && other.name.trim().toLowerCase() === account.name.trim().toLowerCase()
+                    && other.engineId !== account.engineId)
+                  : [];
                 return (
                   <li key={account.id} className={`accounts-directory-row ${isAdmin && !assigned.length ? "unassigned" : ""}`}>
                     <span className="accounts-platform-mark">{metadata?.short || account.identifier.slice(0, 2).toUpperCase() || "?"}</span>
-                    <div className="accounts-directory-identity"><strong>{account.name}</strong><span>{metadata?.label || account.identifier}</span></div>
+                    <div className="accounts-directory-identity">
+                      <strong>{account.name}</strong>
+                      <span>
+                        {metadata?.label || account.identifier}
+                        {showEngineControls && account.engineLabel ? ` · ${account.engineLabel}` : ""}
+                        {isAdmin && account.routingEnabled === false ? ` · ${translate("Backup route")}` : ""}
+                        {isAdmin && account.accountGroupId ? ` · ${translate("Grouped")}` : ""}
+                        {hasCrossEngineDuplicate && !account.accountGroupId ? ` · ${translate("Possible duplicate")}` : ""}
+                      </span>
+                    </div>
                     {isAdmin && (
                       <details className="account-owner-control">
                         <summary aria-label={`${translate("Assign account")}: ${account.name}`}>
@@ -153,10 +240,40 @@ export default function SocialAccountsView({ accounts, configured, uiUrl, loadin
                         </div>
                       </details>
                     )}
+                    {showEngineControls && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={Boolean(assigningId)}
+                        onClick={() => toggleRouting(account)}
+                      >
+                        {translate(account.routingEnabled === false ? "Enable route" : "Set as backup")}
+                      </button>
+                    )}
+                    {isAdmin && account.accountGroupId && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={Boolean(assigningId)}
+                        onClick={() => void patchAccount(account.id, { accountGroupId: null })}
+                      >
+                        {translate("Ungroup")}
+                      </button>
+                    )}
+                    {isAdmin && !account.accountGroupId && duplicatePeers.length > 0 && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={Boolean(assigningId)}
+                        onClick={() => void patchAccount(account.id, { peerIntegrationId: duplicatePeers[0].id })}
+                      >
+                        {translate("Group duplicate")}
+                      </button>
+                    )}
                     <span className={`account-state ${account.disabled ? "warn" : "ok"}`}>
                       {account.disabled ? <><AlertTriangle size={13} /> {translate("Needs reconnect")}</> : <><CheckCircle2 size={13} /> {translate("Ready")}</>}
                     </span>
-                    {account.disabled && isAdmin && uiUrl && <a className="text-button" href={uiUrl} target="_blank" rel="noopener noreferrer">{translate("Reconnect in Postiz")} <ExternalLink size={13} /></a>}
+                    {account.disabled && isAdmin && reconnectUrl && <a className="text-button" href={reconnectUrl} target="_blank" rel="noopener noreferrer">{translate("Reconnect in Postiz")} <ExternalLink size={13} /></a>}
                   </li>
                 );
               })}
@@ -174,7 +291,17 @@ export default function SocialAccountsView({ accounts, configured, uiUrl, loadin
             <span className={`accounts-service-dot ${error || !configured ? "unavailable" : ""}`} />
             <span>{translate(error ? "Postiz connection unavailable" : configured ? "Connected to Postiz" : "Postiz configuration required")}</span>
             {syncedAt && <span>{translate("Last refreshed")}: {new Date(syncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
-            {isAdmin && uiUrl && <a className="text-button" href={uiUrl} target="_blank" rel="noopener noreferrer">{translate("Open Postiz")} <ExternalLink size={13} /></a>}
+            {isAdmin && (showEngineControls ? (
+              <span style={{ display: "inline-flex", gap: 10, flexWrap: "wrap" }}>
+                {engineList.filter((engine) => Boolean(engine.uiUrl)).map((engine) => (
+                  <a key={engine.id} className="text-button" href={engine.uiUrl!} target="_blank" rel="noopener noreferrer">
+                    {engine.label} <ExternalLink size={13} />
+                  </a>
+                ))}
+              </span>
+            ) : (
+              uiUrl && <a className="text-button" href={uiUrl} target="_blank" rel="noopener noreferrer">{translate("Open Postiz")} <ExternalLink size={13} /></a>
+            ))}
           </div>
         </section>
       </div>

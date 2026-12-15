@@ -1,0 +1,4 @@
+Use TypeScript for application code and English for code and technical documentation.
+Keep Next.js route handlers under src/app/api and shared publishing logic under src/lib.
+Keep deploy/mysql/init.sql and upgrade migrations consistent when changing the schema.
+Run the relevant scripts/test-*.mjs checks, TypeScript and ESLint before handing off changes.
