@@ -250,15 +250,15 @@ test("rotation and SAR are baked into displayed dimensions by autorotate then sq
   });
 });
 
-test("empty, corrupt, renamed MOV/MKV, cover-art-only and multiple video streams are rejected without conversion", async () => {
+test("empty, corrupt, renamed MKV, cover-art-only and multiple video streams are rejected without conversion", async () => {
   await withFixtures(async directory => {
-    const cases = ["empty", "corrupt", "mov", "mkv", "cover", "multiple"];
+    const cases = ["empty", "corrupt", "mkv", "cover", "multiple"];
     for (const fixture of cases) {
       const source = join(directory, `${fixture}.mp4`);
       const output = join(directory, `${fixture}-output.mp4`);
       if (fixture === "empty" || fixture === "corrupt") await writeFile(source, fixture === "empty" ? "" : "not an MP4");
       else if (fixture === "cover") generate(source, { codec: "mjpeg", extra: ["-frames:v", "1", "-disposition:v:0", "attached_pic"] });
-      else generate(source, { extra: fixture === "multiple" ? ["-map", "0:v", "-map", "0:v"] : ["-f", fixture === "mkv" ? "matroska" : "mov"] });
+      else generate(source, { extra: fixture === "multiple" ? ["-map", "0:v", "-map", "0:v"] : ["-f", "matroska"] });
       const previousConversions = conversions.length;
       await assert.rejects(transcoding.prepareCompatibleVideo(source, output, new AbortController().signal), error => {
         assertSafe(error);
@@ -266,6 +266,58 @@ test("empty, corrupt, renamed MOV/MKV, cover-art-only and multiple video streams
       });
       assert.equal(conversions.length, previousConversions);
       await assert.rejects(access(output), { code: "ENOENT" });
+    }
+  });
+});
+
+test("H264/AAC MOV remuxes to MP4 without reencoding; HEVC MOV transcodes with AAC copied", async () => {
+  await withFixtures(async directory => {
+    for (const [codec, copyVideo] of [["libx264", true], ["libx265", false]]) {
+      const source = join(directory, `${codec}.mov`);
+      const output = join(directory, `${codec}-output.mp4`);
+      generate(source, { codec });
+      await assert.rejects(validation.validateVideoFile(source), error => error.code === "UNSUPPORTED_VIDEO");
+      let notices = 0;
+      const result = await transcoding.prepareCompatibleVideo(source, output, new AbortController().signal, async () => { notices++; });
+      assert.equal(notices, 1);
+      assert.equal(result.converted, true);
+      assert.equal(result.filePath, output);
+      const inspection = probe(output);
+      assert.equal(inspection.streams[0].codec_name, "h264");
+      assert.equal(inspection.streams[0].pix_fmt, "yuv420p");
+      assert.equal(inspection.streams[1].codec_name, "aac");
+      assert.match(inspection.format.tags.major_brand.trim(), /^(isom|iso[2-9]|mp4[12]|avc1|dash)$/);
+      if (copyVideo) {
+        assert.deepEqual(packetHashes(output, "v:0"), packetHashes(source, "v:0"));
+        assert.equal(conversions.at(-1)[conversions.at(-1).indexOf("-c:v") + 1], "copy");
+      }
+      assert.deepEqual(packetHashes(output, "a:0"), packetHashes(source, "a:0"));
+      assert.equal(conversions.at(-1)[conversions.at(-1).indexOf("-c:a") + 1], "copy");
+      assertBoundedArguments(conversions.at(-1));
+      await validation.validateVideoFile(output);
+    }
+  });
+});
+
+test("full-range yuvj420p H264 and MJPEG MOVs normalize to limited-range yuv420p MP4", async () => {
+  await withFixtures(async directory => {
+    for (const [name, options] of [
+      ["h264-fullrange.mov", { codec: "libx264", pixels: "yuvj420p", audio: "aac" }],
+      ["mjpeg-fullrange.mov", { codec: "mjpeg", pixels: "yuvj420p", audio: null }]
+    ]) {
+      const source = join(directory, name);
+      const output = join(directory, `${name}-output.mp4`);
+      generate(source, options);
+      assert.equal(probe(source).streams[0].pix_fmt, "yuvj420p");
+      const result = await transcoding.prepareCompatibleVideo(source, output, new AbortController().signal);
+      assert.equal(result.converted, true);
+      assert.equal(result.filePath, output);
+      const inspection = probe(output);
+      assert.equal(inspection.streams[0].codec_name, "h264");
+      assert.equal(inspection.streams[0].pix_fmt, "yuv420p");
+      assert.match(inspection.format.tags.major_brand.trim(), /^(isom|iso[2-9]|mp4[12]|avc1|dash)$/);
+      assertBoundedArguments(conversions.at(-1));
+      await validation.validateVideoFile(output);
     }
   });
 });
@@ -302,13 +354,13 @@ test("missing ffmpeg is a safe 503, and existing outputs and the source are neve
 
 function createProcessHarness({ sourceOverrides = {}, outputOverrides = {}, outputSize = 1000, liveSize = 1000, failure = null } = {}) {
   const source = {
-    width: 64, height: 48, durationSeconds: 10,
+    container: "mp4", width: 64, height: 48, durationSeconds: 10,
     video: { index: 0, codec_type: "video", codec_name: "av1", width: 64, height: 48, duration: "10",
       avg_frame_rate: "24/1", r_frame_rate: "24/1", pix_fmt: "yuv420p", sample_aspect_ratio: "1:1" },
     streams: [], ...sourceOverrides
   };
   source.streams = [source.video];
-  const output = { ...source, video: { index: 0, codec_name: "h264", duration: "10", pix_fmt: "yuv420p", avg_frame_rate: "24/1" }, ...outputOverrides };
+  const output = { ...source, container: "mp4", video: { index: 0, codec_name: "h264", duration: "10", pix_fmt: "yuv420p", avg_frame_rate: "24/1" }, ...outputOverrides };
   output.streams = [output.video];
   const harness = { signals: [], removed: false, created: false, closed: false, callback: null, timeout: null };
   const child = new EventEmitter();

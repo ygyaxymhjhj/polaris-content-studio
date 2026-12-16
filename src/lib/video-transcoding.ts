@@ -14,6 +14,8 @@ const MAX_SOURCE_DURATION_SECONDS = 3600;
 interface CompatibilityPlan {
   encodeVideo: boolean;
   encodeAudio: boolean;
+  /** A QuickTime MOV source is remuxed to MP4 even when its streams are already compatible. */
+  remux: boolean;
   dropIncompatibleAudioTracks: boolean;
   width: number;
   height: number;
@@ -82,7 +84,8 @@ function planCompatibility(inspected: InspectedVideoFile): CompatibilityPlan {
   }
   const dropIncompatibleAudioTracks = inspected.streams.some(stream => stream.codec_type === "audio"
     && stream.index !== inspected.audio?.index && stream.codec_name !== "aac");
-  return { encodeVideo, encodeAudio: !!inspected.audio && inspected.audio.codec_name !== "aac", dropIncompatibleAudioTracks,
+  return { encodeVideo, encodeAudio: !!inspected.audio && inspected.audio.codec_name !== "aac",
+    remux: inspected.container !== "mp4", dropIncompatibleAudioTracks,
     width: outputWidth, height: outputHeight, frameRate, normalizeFrameRate };
 }
 
@@ -119,10 +122,10 @@ function buildConversionArguments(inputPath: string, outputPath: string, inspect
   if (inspected.audio) arguments_.push("-map", `0:${inspected.audio.index}`);
   arguments_.push("-map_metadata", "-1", "-map_metadata:s", "-1", "-map_chapters", "-1", "-sn", "-dn");
   if (plan.encodeVideo) {
-    const filters = [`scale=${plan.width}:${plan.height}`, "setsar=1"];
+    const filters = [`scale=${plan.width}:${plan.height}:out_range=limited`, "setsar=1"];
     if (plan.normalizeFrameRate) filters.push("fps=30");
     arguments_.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "main",
-      "-pix_fmt", "yuv420p", "-vf", filters.join(","), "-metadata:s:v:0", "rotate=0");
+      "-pix_fmt", "yuv420p", "-color_range", "tv", "-vf", filters.join(","), "-metadata:s:v:0", "rotate=0");
   } else arguments_.push("-c:v", "copy");
   if (inspected.audio) arguments_.push("-c:a", plan.encodeAudio ? "aac" : "copy");
   if (plan.encodeAudio) arguments_.push("-b:a", "192k");
@@ -188,7 +191,7 @@ function assertCompleteOutput(source: InspectedVideoFile, output: InspectedVideo
   const videoOutputDuration = Number(output.video.duration);
   const audioSourceDuration = Number(source.audio?.duration);
   const audioOutputDuration = Number(output.audio?.duration);
-  if (resultPlan.encodeVideo || resultPlan.encodeAudio || resultPlan.dropIncompatibleAudioTracks || (!!source.audio !== !!output.audio)
+  if (resultPlan.encodeVideo || resultPlan.encodeAudio || resultPlan.remux || resultPlan.dropIncompatibleAudioTracks || (!!source.audio !== !!output.audio)
     || Math.abs(source.durationSeconds - output.durationSeconds) > durationTolerance
     || (Number.isFinite(videoSourceDuration) && videoSourceDuration > 0
       && (!Number.isFinite(videoOutputDuration) || Math.abs(videoSourceDuration - videoOutputDuration) > durationTolerance))
@@ -211,7 +214,7 @@ export async function prepareCompatibleVideo(
     const sourceBytes = await readLocalVideoSize(inputPath);
     const source = await inspectVideoFile(inputPath, signal);
     const plan = planCompatibility(source);
-    if (!plan.encodeVideo && !plan.encodeAudio && !plan.dropIncompatibleAudioTracks) {
+    if (!plan.encodeVideo && !plan.encodeAudio && !plan.remux && !plan.dropIncompatibleAudioTracks) {
       throwIfAborted(signal);
       return { filePath: inputPath, metadata: { width: source.width, height: source.height, durationSeconds: source.durationSeconds },
         bytes: sourceBytes, converted: false };

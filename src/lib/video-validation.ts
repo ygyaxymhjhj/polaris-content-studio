@@ -67,10 +67,10 @@ export function readVideoFilename(encodedName: string | null): string {
     if (!encodedName || encodedName.length > 4096) throw new Error();
     filename = decodeURIComponent(encodedName);
   } catch {
-    throw new VideoUploadError("Choose an MP4 file with a valid filename.", "INVALID_FILENAME", 400);
+    throw new VideoUploadError("Choose an MP4 or MOV file with a valid filename.", "INVALID_FILENAME", 400);
   }
-  if (filename.length > 255 || !/\.mp4$/i.test(filename) || /[\u0000-\u001f\u007f/\\]/.test(filename)) {
-    throw new VideoUploadError("Choose an MP4 file with a valid filename (at most 255 characters).", "INVALID_FILENAME", 400);
+  if (filename.length > 255 || !/\.(?:mp4|mov)$/i.test(filename) || /[\u0000-\u001f\u007f/\\]/.test(filename)) {
+    throw new VideoUploadError("Choose an MP4 or MOV file with a valid filename (at most 255 characters).", "INVALID_FILENAME", 400);
   }
   return filename;
 }
@@ -82,7 +82,7 @@ export function readVideoContentLength(value: string | null): number | null {
   }
   const length = Number(value);
   if (length > MAX_VIDEO_UPLOAD_BYTES) {
-    throw new VideoUploadError("The video is too large. Choose an MP4 up to 500 MB.", "VIDEO_TOO_LARGE", 413);
+    throw new VideoUploadError("The video is too large. Choose an MP4 or MOV up to 500 MB.", "VIDEO_TOO_LARGE", 413);
   }
   return length;
 }
@@ -102,7 +102,7 @@ export async function streamVideoUpload(
   signal: AbortSignal
 ): Promise<{ bytes: number; checksum: string }> {
   throwIfUploadAborted(signal);
-  if (!request.body) throw new VideoUploadError("Choose a non-empty MP4 file.", "EMPTY_VIDEO", 400);
+  if (!request.body) throw new VideoUploadError("Choose a non-empty MP4 or MOV file.", "EMPTY_VIDEO", 400);
   const reader = request.body.getReader();
   const checksum = createHash("sha256");
   let bytes = 0;
@@ -119,12 +119,12 @@ export async function streamVideoUpload(
         if (done) break;
         bytes += value.byteLength;
         if (bytes > MAX_VIDEO_UPLOAD_BYTES) {
-          throw new VideoUploadError("The video is too large. Choose an MP4 up to 500 MB.", "VIDEO_TOO_LARGE", 413);
+          throw new VideoUploadError("The video is too large. Choose an MP4 or MOV up to 500 MB.", "VIDEO_TOO_LARGE", 413);
         }
         checksum.update(value);
         await file.writeFile(value);
       }
-      if (bytes === 0) throw new VideoUploadError("Choose a non-empty MP4 file.", "EMPTY_VIDEO", 400);
+      if (bytes === 0) throw new VideoUploadError("Choose a non-empty MP4 or MOV file.", "EMPTY_VIDEO", 400);
       if (expectedBytes !== null && expectedBytes !== bytes) {
         throw new VideoUploadError("The video upload was incomplete. Upload the file again.", "INCOMPLETE_UPLOAD", 400);
       }
@@ -169,6 +169,8 @@ export interface InspectedVideoStream {
 }
 
 export interface InspectedVideoFile extends ValidatedVideoMetadata {
+  /** Source container family: QuickTime MOV must be remuxed to MP4 before upload. */
+  container: "mp4" | "mov";
   video: InspectedVideoStream;
   audio?: InspectedVideoStream;
   streams: InspectedVideoStream[];
@@ -179,7 +181,9 @@ interface ProbeResult {
   streams?: InspectedVideoStream[];
 }
 
-/** Inspects only a self-contained MP4; codec compatibility is decided separately. */
+const MP4_BRAND = /^(isom|iso[2-9]|mp4[12]|avc1|dash)$/;
+
+/** Inspects only a self-contained MP4 or QuickTime MOV; codec compatibility is decided separately. */
 export async function inspectVideoFile(filePath: string, signal?: AbortSignal): Promise<InspectedVideoFile> {
   if (signal) throwIfUploadAborted(signal);
   const probeSignal = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15_000)]);
@@ -204,7 +208,7 @@ export async function inspectVideoFile(filePath: string, signal?: AbortSignal): 
     if (result.error.code === "ENOENT") {
       throw new VideoUploadError("Video validation is unavailable. Ask an administrator to install ffprobe or set FFPROBE_PATH, then retry.", "FFPROBE_UNAVAILABLE", 503);
     }
-    throw new VideoUploadError("This MP4 could not be validated. Convert it to an H.264 MP4 with optional AAC audio and try again.", "INVALID_VIDEO", 400);
+    throw new VideoUploadError("This video could not be validated. Use an MP4 or MOV file and try again.", "INVALID_VIDEO", 400);
   }
 
   let probe: ProbeResult;
@@ -212,31 +216,32 @@ export async function inspectVideoFile(filePath: string, signal?: AbortSignal): 
     probe = JSON.parse(result.stdout) as ProbeResult;
     if (!probe || typeof probe !== "object") throw new Error();
   } catch {
-    throw new VideoUploadError("This MP4 could not be validated. Convert it to H.264 MP4 and try again.", "INVALID_VIDEO", 400);
+    throw new VideoUploadError("This video could not be validated. Use an MP4 or MOV file and try again.", "INVALID_VIDEO", 400);
   }
   const streams = Array.isArray(probe.streams) ? probe.streams : [];
   if (streams.some(stream => !stream || typeof stream !== "object")) {
-    throw new VideoUploadError("This MP4 could not be validated. Choose a valid MP4 and try again.", "INVALID_VIDEO", 400);
+    throw new VideoUploadError("This video could not be validated. Use an MP4 or MOV file and try again.", "INVALID_VIDEO", 400);
   }
   const videos = streams.filter(stream => stream.codec_type === "video");
   const video = videos[0];
   const durationSeconds = Number(probe.format?.duration);
-  const supportedBrand = /^(isom|iso[2-9]|mp4[12]|avc1|dash)$/.test(probe.format?.tags?.major_brand?.trim() || "");
-  if (!probe.format?.format_name?.split(",").includes("mp4") || !supportedBrand
+  const brand = probe.format?.tags?.major_brand?.trim() || "";
+  const container = MP4_BRAND.test(brand) ? "mp4" : brand === "qt" ? "mov" : null;
+  if (!probe.format?.format_name?.split(",").includes("mp4") || !container
     || videos.length !== 1 || !video || !video.codec_name || video.disposition?.attached_pic
     || !Number.isInteger(video.index) || video.index < 0
     || !Number.isInteger(video.width) || !Number.isInteger(video.height) || !video.width || !video.height || video.width < 0 || video.height < 0
     || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
-    throw new VideoUploadError("Use a valid MP4 containing one video stream and optional audio. MOV and MKV are not supported.", "UNSUPPORTED_VIDEO", 400);
+    throw new VideoUploadError("Use a valid MP4 or MOV containing one video stream and optional audio.", "UNSUPPORTED_VIDEO", 400);
   }
-  return { width: video.width, height: video.height, durationSeconds, video,
+  return { width: video.width, height: video.height, durationSeconds, container, video,
     audio: streams.find(stream => stream.codec_type === "audio"), streams };
 }
 
-/** Preserves the strict H.264/AAC validation contract for existing callers. */
+/** Preserves the strict H.264/AAC MP4 validation contract for existing callers. */
 export async function validateVideoFile(filePath: string, signal?: AbortSignal): Promise<ValidatedVideoMetadata> {
   const inspected = await inspectVideoFile(filePath, signal);
-  if (inspected.video.codec_name !== "h264"
+  if (inspected.container !== "mp4" || inspected.video.codec_name !== "h264"
     || inspected.streams.some(stream => stream.codec_type !== "video" && (stream.codec_type !== "audio" || stream.codec_name !== "aac"))) {
     throw new VideoUploadError("Use an MP4 containing one H.264 video and optional AAC audio. Convert this file and try again.", "UNSUPPORTED_VIDEO", 400);
   }

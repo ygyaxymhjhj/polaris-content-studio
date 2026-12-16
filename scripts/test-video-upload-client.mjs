@@ -94,11 +94,11 @@ function createEnvironment() {
   };
 }
 
-function startUpload(environment, controller = new AbortController()) {
+function startUpload(environment, controller = new AbortController(), file = sample) {
   const phases = [];
   const progress = [];
   let result;
-  const completion = environment.uploadVideo(sample, controller.signal, percent => progress.push(percent), phase => phases.push(phase))
+  const completion = environment.uploadVideo(file, controller.signal, percent => progress.push(percent), phase => phases.push(phase))
     .then(value => { result = { video: value }; }, error => { result = { error }; });
   return { controller, phases, progress, completion, get result() { return result; } };
 }
@@ -114,6 +114,33 @@ for (const status of [200, 201]) {
   await upload.completion;
   assert.equal(upload.result.video.id, video.id);
   assert.equal(environment.reads.length, 0, 'Successful receipt replay never polls or reuploads');
+}
+
+{
+  const environment = createEnvironment();
+  const mov = new File(['sample-mov'], 'clip.mov', { type: 'video/quicktime' });
+  const upload = startUpload(environment, new AbortController(), mov);
+  const request = environment.uploads[0];
+  assert.equal(request.file, mov, 'Original raw MOV is the upload body');
+  assert.equal(request.headers['Content-Type'], 'video/quicktime');
+  request.respond(201, { video: { ...video, name: 'clip.mov' } });
+  await upload.completion;
+  assert.equal(upload.result.video.name, 'clip.mov');
+  for (const file of [new File(['x'], 'clip.mkv', { type: 'video/x-matroska' }), new File(['x'], 'clip.mov', { type: 'image/png' })]) {
+    assert.throws(() => environment.uploadVideo(file, new AbortController().signal, () => {}), /JPG, PNG, WebP image, MP4, or MOV/);
+  }
+  const renamedMov = new File(['qt-bytes'], 'renamed.mp4', { type: 'video/quicktime' });
+  const renamedUpload = startUpload(environment, new AbortController(), renamedMov);
+  assert.equal(environment.uploads[1].headers['Content-Type'], 'video/mp4');
+  environment.uploads[1].respond(201, { video: { ...video, name: 'renamed.mp4' } });
+  await renamedUpload.completion;
+  assert.equal(renamedUpload.result.video.name, 'renamed.mp4');
+  const uppercaseMimeMov = new File(['qt-bytes'], 'CLIP.MOV', { type: ' VIDEO/QUICKTIME ' });
+  const uppercaseUpload = startUpload(environment, new AbortController(), uppercaseMimeMov);
+  assert.equal(environment.uploads[2].headers['Content-Type'], 'video/quicktime');
+  environment.uploads[2].respond(201, { video: { ...video, name: 'CLIP.MOV' } });
+  await uppercaseUpload.completion;
+  assert.equal(uppercaseUpload.result.video.name, 'CLIP.MOV');
 }
 
 for (const code of ['UNKNOWN_FAILURE', '__proto__', 'toString']) {
@@ -222,15 +249,16 @@ for (const state of ['succeeded', 'failed', 'cancelled']) {
   assert.equal(environment.reads.length, 1, 'Cancellation stops every pending poll timer');
 }
 
-for (const state of ['failed', 'cancelled']) {
+for (const [state, code] of [['failed', 'VIDEO_CONVERSION_FAILED'], ['failed', 'VIDEO_CONVERSION_INCOMPLETE'], ['cancelled', 'VIDEO_CONVERSION_FAILED']]) {
   const environment = createEnvironment();
   const upload = startUpload(environment);
-  environment.responses.push(Response.json({ job: createJob(state, 'converting', { code: 'VIDEO_CONVERSION_FAILED', error: '/private/server ffmpeg stderr' }) }));
+  environment.responses.push(Response.json({ job: createJob(state, 'converting', { code, error: '/private/server ffmpeg stderr' }) }));
   environment.uploads[0].respond(202, { job: createJob() });
   await environment.advance(2000);
   await upload.completion;
   assert.ok(upload.result.error);
   assert.doesNotMatch(upload.result.error.message, /private|stderr/);
+  if (state === 'failed') assert.equal(upload.result.error.message, 'Could not convert this video to H.264. Try a different MP4 or MOV.');
   if (state === 'cancelled') assert.equal(upload.result.error.name, 'AbortError');
   assert.equal(environment.deletes.length, 0, 'Server terminal state does not trigger implicit deletion');
 }

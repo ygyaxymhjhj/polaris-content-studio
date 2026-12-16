@@ -953,15 +953,18 @@ try {
   const writes = () => requests.filter(request => request.method !== 'GET').length;
   const expectedOldImage = storedPost.imageUrl;
   assert.match(await videoInput.getAttribute('accept'), /video\/mp4/);
+  assert.match(await videoInput.getAttribute('accept'), /video\/quicktime/);
+  assert.match(await videoInput.getAttribute('accept'), /\.mov/);
   assert.doesNotMatch(await videoInput.getAttribute('accept'), /video\/\*/);
   assert.doesNotMatch(await page.locator('.post-composer-media').innerText(), /500 MB|30 MB/);
   const boundary = await page.evaluate(() => {
     const chunk = new Blob([new Uint8Array(1024 * 1024)]);
     const maximum = new File(Array(500).fill(chunk), 'limit.mp4', { type: 'video/mp4' });
     window.testValidateVideoUpload(maximum);
+    window.testValidateVideoUpload(new File(['mov'], 'accepted.mov', { type: 'video/quicktime' }));
     const rejected = [];
     for (const file of [new File([maximum, new Uint8Array(1)], 'too-large.mp4', { type: 'video/mp4' }),
-      new File([], 'empty.mp4', { type: 'video/mp4' }), new File(['mov'], 'other.mov', { type: 'video/quicktime' })]) {
+      new File([], 'empty.mp4', { type: 'video/mp4' }), new File(['mkv'], 'other.mkv', { type: 'video/x-matroska' })]) {
       try { window.testValidateVideoUpload(file); } catch (error) { rejected.push(error.message); }
     }
     const transfer = new DataTransfer();
@@ -971,7 +974,7 @@ try {
     input.dispatchEvent(new Event('change', { bubbles: true }));
     return rejected;
   });
-  assert.deepEqual(boundary, ['This video exceeds 500 MB. Choose an MP4 up to 500 MB.', 'Choose a non-empty MP4 video.', 'Use a JPG, PNG, WebP image or an MP4 video.']);
+  assert.deepEqual(boundary, ['This video exceeds 500 MB. Choose an MP4 or MOV up to 500 MB.', 'Choose a non-empty MP4 or MOV video.', 'Use a JPG, PNG, WebP image, MP4, or MOV video.']);
   await page.getByRole('alert').filter({ hasText: 'exceeds 500 MB' }).waitFor();
   assert.equal(uploads.length, 0, 'oversized video is rejected before network work');
   assert.equal(await page.locator('.post-media-thumbnail img').getAttribute('src'), expectedOldImage);
@@ -1223,7 +1226,7 @@ try {
   const controlledProcessing = processingJobs.get(queuedJob.id);
   assert.equal(jobReads.length, readsBeforeProcessing, 'POST 202 does not wait for even the first processing poll');
   const writesBeforeProcessing = writes();
-  const processingLabels = ['Video queued…', 'Validating video…', 'Converting video to H.264…', 'Saving video…'];
+  const processingLabels = ['Video queued…', 'Validating video…', 'Converting video to MP4…', 'Saving video…'];
   const processingUpdates = [{ state: 'running', phase: 'validating' }, { state: 'running', phase: 'converting' },
     { state: 'running', phase: 'saving' }, { state: 'succeeded', phase: 'saving', video: uploads.at(-1) }];
   for (const [phaseIndex, label] of processingLabels.entries()) {
@@ -1233,7 +1236,7 @@ try {
     }
     assert.equal(writes(), writesBeforeProcessing, 'No autosave/push during queued/running processing');
     assert.equal(storedPost.videoMediaId, null, 'Unfinished job never becomes a draft media reference');
-    if (label === 'Converting video to H.264…') {
+    if (label === 'Converting video to MP4…') {
       await videoPreview.evaluate(element => element.dispatchEvent(new Event('error')));
       assert.equal(await page.getByRole('alert').count(), 0, 'Unsupported local preview does not reject server conversion');
       assert.equal(await videoPreview.evaluate(element => element.autoplay), false, 'Local preview never auto-plays');

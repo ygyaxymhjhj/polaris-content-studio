@@ -80,11 +80,11 @@ export default function AssetImageEditor({
   const videoUrl = videoPreview || (videoMediaId ? getVideoPreviewUrl(videoMediaId) : "");
   const hasMedia = Boolean(imageMediaIds?.length || value || videoUrl);
   const imageCount = imageMediaIds === undefined ? Number(Boolean(value && !videoUrl)) : imageMediaIds.length;
-  const acceptedTypes = [...ACCEPTED_IMAGE_TYPES, ...(onVideoChange ? ["video/mp4", ".mp4"] : [])].join(",");
+  const acceptedTypes = [...ACCEPTED_IMAGE_TYPES, ...(onVideoChange ? ["video/mp4", "video/quicktime", ".mp4", ".mov"] : [])].join(",");
   const inputLabel = t(onVideoChange ? "Upload post media" : "Upload post image");
   const mediaLabel = t(onVideoChange ? "Post media" : "Post image");
   const processingLabels: Record<VideoProcessingPhase, string> = {
-    queued: "Video queued…", validating: "Validating video…", converting: "Converting video to H.264…", saving: "Saving video…"
+    queued: "Video queued…", validating: "Validating video…", converting: "Converting video to MP4…", saving: "Saving video…"
   };
   const busyLabel = videoProgress === null ? t("Processing image…") : videoProcessing ? t(processingLabels[videoProcessing]) : videoProgress < 100
     ? `${t("Uploading video…")} ${videoProgress}%` : t("Video transferred. Waiting for processing…");

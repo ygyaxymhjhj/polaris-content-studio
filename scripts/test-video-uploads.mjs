@@ -305,6 +305,24 @@ test("auth, cross-origin, content type, request ID, filename and early size chec
   }
 });
 
+test("MOV upload headers and filenames pass preflight; unsupported extensions and content types still fail", async () => {
+  const harness = createRouteHarness();
+  const movHeaders = { "content-type": "video/quicktime", "x-file-name": encodeURIComponent("clip.mov") };
+  const response = await harness.route.POST(makeRequest(undefined, { headers: movHeaders }));
+  assert.equal(response.status, 202);
+  assert.equal(harness.jobs[0].name, "clip.mov");
+  await harness.finishJobs();
+  assert.equal(harness.rows[0].name, "clip.mov");
+  await harness.assertClean();
+  const rejected = createRouteHarness();
+  for (const headers of [{ "content-type": "video/quicktime", "x-file-name": "clip.avi" },
+    { "content-type": "video/mp4; codecs=avc1", "x-file-name": "clip.mp4" }]) {
+    const result = await rejected.route.POST(makeRequest(undefined, { headers }));
+    assert.ok(result.status === 400 || result.status === 415);
+  }
+  assert.equal(rejected.temporaryFiles.length, 0);
+});
+
 test("same owner successful request ID replays only identical SHA-256, never uploads again or creates drafts", async () => {
   const harness = createRouteHarness();
   assert.equal((await harness.route.POST(makeRequest())).status, 202);
@@ -770,7 +788,7 @@ test("image actual byte limits, encoded limits, corrupt files and pixel bombs bl
   } finally { globalThis.fetch = async () => { throw new Error("Unexpected network request"); }; }
 });
 
-test("real ffprobe accepts a local H264/AAC MP4, rejects fake, truncated, wrong container and wrong codec", async () => {
+test("real ffprobe accepts local H264/AAC MP4 and MOV containers, rejects fake, truncated and wrong codec files", async () => {
   const fixtureDirectory = await mkdtemp("/tmp/polaris-video-fixture-");
   const videoPath = join(fixtureDirectory, "valid.mp4");
   const generate = (output, codec = "libx264", extra = []) => execFileSync(ffmpegPath, [
@@ -810,15 +828,21 @@ test("real ffprobe accepts a local H264/AAC MP4, rejects fake, truncated, wrong 
     await harness.assertClean();
     const forgedPath = join(fixtureDirectory, "fake.mp4");
     const truncatedPath = join(fixtureDirectory, "truncated.mp4");
+    const movPath = join(fixtureDirectory, "quicktime.mov");
     const wrongContainer = join(fixtureDirectory, "quicktime.mp4");
     const wrongCodec = join(fixtureDirectory, "mpeg4.mp4");
     await writeFile(forgedPath, "not video/mp4");
     await writeFile(truncatedPath, validBytes.subarray(0, 50));
+    generate(movPath, "libx264", ["-f", "mov"]);
     generate(wrongContainer, "libx264", ["-f", "mov"]);
     generate(wrongCodec, "mpeg4");
+    const inspectedMov = await validation.inspectVideoFile(movPath);
+    assert.equal(inspectedMov.container, "mov");
+    assert.equal(inspectedMov.width, 64);
     for (const path of [forgedPath, truncatedPath, wrongContainer, wrongCodec]) {
       await assert.rejects(validation.validateVideoFile(path), error => { assertSafe(error.message); return error.status === 400; });
     }
+    await assert.rejects(validation.validateVideoFile(movPath), error => { assertSafe(error.message); return error.code === "UNSUPPORTED_VIDEO"; });
   } finally {
     globalThis.fetch = async () => { throw new Error("Unexpected network request"); };
     await rm(fixtureDirectory, { recursive: true, force: true });

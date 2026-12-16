@@ -24,24 +24,28 @@ class VideoJobReadError extends Error {
 }
 
 export function validateVideoUpload(file: File): void {
-  if (!/\.mp4$/i.test(file.name) || (file.type !== "video/mp4" && file.type !== "")) {
-    throw new Error("Use a JPG, PNG, WebP image or an MP4 video.");
+  const extension = file.name.toLowerCase().match(/\.(mp4|mov)$/)?.[1];
+  const mimeType = file.type.trim().toLowerCase();
+  const allowedType = mimeType === "" || mimeType === "video/mp4" || mimeType === "video/quicktime";
+  if (!extension || !allowedType) {
+    throw new Error("Use a JPG, PNG, WebP image, MP4, or MOV video.");
   }
-  if (!file.size) throw new Error("Choose a non-empty MP4 video.");
-  if (file.size > MAX_VIDEO_UPLOAD_BYTES) throw new Error("This video exceeds 500 MB. Choose an MP4 up to 500 MB.");
+  if (!file.size) throw new Error("Choose a non-empty MP4 or MOV video.");
+  if (file.size > MAX_VIDEO_UPLOAD_BYTES) throw new Error("This video exceeds 500 MB. Choose an MP4 or MOV up to 500 MB.");
 }
 
 const uploadErrors: Record<string, string> = {
-  VIDEO_TOO_LARGE: "This video exceeds 500 MB. Choose an MP4 up to 500 MB.",
-  EMPTY_VIDEO: "Choose a non-empty MP4 video.",
-  INVALID_VIDEO: "Convert this file to an H.264 MP4 with optional AAC audio, then try again.",
-  UNSUPPORTED_VIDEO: "Convert this file to an H.264 MP4 with optional AAC audio, then try again.",
+  VIDEO_TOO_LARGE: "This video exceeds 500 MB. Choose an MP4 or MOV up to 500 MB.",
+  EMPTY_VIDEO: "Choose a non-empty MP4 or MOV video.",
+  INVALID_VIDEO: "Use a valid MP4 or MOV video and try again.",
+  UNSUPPORTED_VIDEO: "Use a valid MP4 or MOV video with one video stream and optional audio.",
   FFPROBE_UNAVAILABLE: "Video validation is unavailable. Ask an administrator to check the server.",
   FFMPEG_UNAVAILABLE: "Video conversion is unavailable. Ask an administrator to check the server.",
-  VIDEO_CONVERSION_FAILED: "Could not convert this video to H.264. Please try another MP4.",
-  VIDEO_CONVERSION_TIMEOUT: "Video conversion timed out. Please try another MP4.",
-  VIDEO_PROCESSING_FAILED: "Could not process this video. Please try another MP4.",
-  VIDEO_RESOURCE_LIMIT: "This video exceeds the processing limits. Choose a smaller or shorter MP4.",
+  VIDEO_CONVERSION_FAILED: "Could not convert this video to H.264. Try a different MP4 or MOV.",
+  VIDEO_CONVERSION_INCOMPLETE: "Could not convert this video to H.264. Try a different MP4 or MOV.",
+  VIDEO_CONVERSION_TIMEOUT: "Video conversion timed out. Try a different MP4 or MOV.",
+  VIDEO_PROCESSING_FAILED: "Could not process this video. Try a different MP4 or MOV.",
+  VIDEO_RESOURCE_LIMIT: "This video exceeds the processing limits. Choose a smaller or shorter video.",
   UPLOAD_TIMEOUT: "Video upload timed out. Please try again.",
   UPLOAD_READ_FAILED: "Could not upload this video. Please try again.",
   INCOMPLETE_UPLOAD: "Could not upload this video. Please try again.",
@@ -150,7 +154,7 @@ export function uploadVideo(
 
     request.open("POST", "/api/media/uploads");
     request.timeout = 600_000;
-    request.setRequestHeader("Content-Type", "video/mp4");
+    request.setRequestHeader("Content-Type", /\.mov$/i.test(file.name) ? "video/quicktime" : "video/mp4");
     request.setRequestHeader("X-Upload-Request-Id", createClientId());
     request.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
     const normalizedEngineIds = [...new Set((engineIds ?? []).filter(Boolean))];
@@ -194,7 +198,7 @@ async function pollVideoProcessing(
   while (true) {
     if (signal.aborted) throw createAbortError();
     if (job.state === "succeeded" && job.video) return job.video;
-    if (job.state === "failed") throw getSafeUploadError(job, "Could not process this video. Please try another MP4.");
+    if (job.state === "failed") throw getSafeUploadError(job, "Could not process this video. Try a different MP4 or MOV.");
     if (job.state === "cancelled") throw createAbortError();
     if (job.state !== "queued" && job.state !== "running") throw new VideoProcessingStatusError(unknownProcessingStatus, job);
     onProcessing?.(job.state === "queued" ? "queued" : job.phase);

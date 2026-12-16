@@ -524,6 +524,35 @@ test("real tiny AV1 MP4 normalizes to H264 and flows through durable worker with
   assert.equal((await validation.validateVideoFile(uploadedFixture)).width, 64);
 });
 
+test("real H264/AAC MOV uploads through the route, remuxes to MP4 and flows through the durable worker with only mocked Postiz", async () => {
+  const harness = createHarness();
+  const fixture = join(temporaryRoot, "tiny.mov");
+  execFileSync(ffmpegPath, ["-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10",
+    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "0.4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-f", "mov", "-y", fixture], { stdio: "pipe" });
+  const transcoding = loadModule("../src/lib/video-transcoding.ts", { "./video-types": videoTypes, "./video-validation": validation });
+  harness.normalize = transcoding.prepareCompatibleVideo;
+  const request = new NextRequest("https://polaris.test/api/media/uploads", {
+    method: "POST", duplex: "half", body: await readFile(fixture),
+    headers: { origin: "https://polaris.test", "content-type": "video/quicktime", "x-file-name": "clip.mov",
+      "x-upload-request-id": randomUUID() }
+  });
+  const response = await harness.route.POST(request);
+  assert.equal(response.status, 202);
+  await harness.processing.processVideoProcessingJobs();
+  assert.equal(harness.jobs[0].state, "succeeded");
+  assert.equal(harness.receipts.length, 1);
+  assert.equal(harness.receipts[0].name, "clip.mov");
+  assert.equal(harness.uploads.length, 1);
+  const uploadedFixture = join(temporaryRoot, "uploaded-from-mov.mp4");
+  await writeFile(uploadedFixture, harness.uploads[0].bytes);
+  const inspected = await validation.inspectVideoFile(uploadedFixture);
+  assert.equal(inspected.container, "mp4");
+  const normalized = await validation.validateVideoFile(uploadedFixture);
+  assert.equal(normalized.width, 64);
+  assert.ok(normalized.durationSeconds > 0);
+});
+
 test("processing schema is identical in init/migration and retains append-only ready permissions", () => {
   const migration = readFileSync(new URL("../deploy/mysql/migrations/2026-10-22-video-processing.sql", import.meta.url), "utf8");
   const initialization = readFileSync(new URL("../deploy/mysql/init.sql", import.meta.url), "utf8");

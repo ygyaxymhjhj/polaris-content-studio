@@ -1,6 +1,6 @@
 # Manual posts (Overview and Posts)
 
-Overview and Posts let a signed-in member write a post by hand, attach up to ten images or one MP4, and choose
+Overview and Posts let a signed-in member write a post by hand, attach up to ten images or one MP4/MOV video, and choose
 **When to post?**: save it in Postiz as a draft, schedule it for a future time, or publish it now. Draft remains
 the default; scheduling and immediate publishing are explicit choices per post. The AI workspace, its projects
 and their export flow are unchanged.
@@ -112,12 +112,12 @@ engine, so a simultaneous administrator change can still race with creation of t
   snapshots never inherit an earlier target's link. Members still cannot open Team submissions or
   another member's post.
 - **Images.** Select or drop up to ten JPG/PNG/WebP images, append more, remove individual images,
-  or move them left/right. X permits four; YouTube requires one MP4 instead. Each original may be
+  or move them left/right. X permits four; YouTube requires one video instead. Each original may be
   up to 30 MiB; the browser prepares at most 1 MiB/2048 px before uploading it individually.
   The server decodes and validates each image, uploads it once to Postiz and records an owner-bound
   local ID. Saving and submission use ordered IDs, not repeated base64 bodies. Failed files can be
   retried independently; cancellation and late responses cannot replace another editor session.
-  Legacy inline images remain readable and are imported on first append. Images and MP4 are exclusive.
+  Legacy inline images remain readable and are imported on first append. Images and video are exclusive.
 - **Video references.** POST/PATCH accept `videoMediaId` as an omitted field, `null` or an uploaded
   local UUID. On PATCH, omission keeps the stored attachment; `null` removes only the video. Setting
   a video clears all image columns, and setting an image clears the video reference. Nonempty image
@@ -157,14 +157,14 @@ Verified against the official documentation:
   stores UTC and rejects a `schedule` whose time is missing, invalid or not in the future. The
   worker revalidates the frozen time before calling Postiz, so a queued job that outlives its slot
   fails instead of publishing late or immediately.
-- YouTube channels use the same account selection, MP4 upload and queue. Selecting YouTube reveals
-  the existing post title field as a video title; submission requires an owned MP4, a 2–100-character
+- YouTube channels use the same account selection, MP4/MOV upload and queue. Selecting YouTube reveals
+  the existing post title field as a video title; submission requires an owned MP4/MOV video, a 2–100-character
   title without `<` or `>`, and a description of at most 5,000 UTF-8 bytes without `<` or `>`
   (empty is allowed).
   The title is frozen with the content and video reference in the queued task. Settings use
   `__type: "youtube"`, the frozen `title`, and `type: "public"` for visibility when published.
   Drafts still require promotion in Postiz. No audience declaration is inferred. The existing
-  500 MiB MP4 limit still applies, and Google OAuth credentials are configured only on Postiz.
+  500 MiB video limit still applies, and Google OAuth credentials are configured only on Postiz.
 - The returned `postId` is stored per account. Non-rejected accepted accounts are not submitted again;
   transport-uncertain results require manual review rather than automatic retries.
 

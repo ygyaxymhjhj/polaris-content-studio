@@ -44,8 +44,9 @@ export async function POST(request: NextRequest) {
     if (!configuredIds.size) {
       return failure("Video uploads are unavailable. Ask an administrator to configure a publishing engine.", "POSTIZ_UNAVAILABLE", 503);
     }
-    if (request.headers.get("content-type")?.trim().toLowerCase() !== "video/mp4") {
-      return failure("Upload the original MP4 file bytes, not a multipart form.", "INVALID_CONTENT_TYPE", 415);
+    const contentType = request.headers.get("content-type")?.trim().toLowerCase();
+    if (contentType !== "video/mp4" && contentType !== "video/quicktime") {
+      return failure("Upload the original MP4 or MOV file bytes, not a multipart form.", "INVALID_CONTENT_TYPE", 415);
     }
     const requestIdHeader = request.headers.get("x-upload-request-id");
     if (!isVideoMediaId(requestIdHeader)) return failure("A valid upload request ID is required.", "INVALID_REQUEST_ID", 400);

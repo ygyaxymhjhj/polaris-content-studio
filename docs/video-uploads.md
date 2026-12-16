@@ -1,4 +1,4 @@
-# 单个 MP4 异步兼容处理与媒体引用
+# 单个 MP4/MOV 异步兼容处理与媒体引用
 
 ## 状态与上线门槛
 
@@ -8,12 +8,12 @@
 
 `POST /api/media/uploads` 使用登录会话和现有 same-origin 检查。请求体直接发送原始 `File` 字节，不是 multipart，也不是 JSON/base64。
 
-- `Content-Type: video/mp4`
+- `Content-Type: video/mp4`（MP4）或 `video/quicktime`（MOV）
 - `X-Upload-Request-Id: <UUID>`：同一个文件重试沿用；换文件使用新 UUID。
-- `X-File-Name: encodeURIComponent(file.name)`：MP4 扩展名，最长 255 个 UTF-16 码元，不允许控制字符和目录分隔符。
+- `X-File-Name: encodeURIComponent(file.name)`：MP4 或 MOV 扩展名，最长 255 个 UTF-16 码元，不允许控制字符和目录分隔符。
 - 原文件非空，最大 `500 * 1024 * 1024` 字节。`Content-Length` 可省略；有值时用于提前拒绝和检测截断，最终以实际流读取字节数为准。
 
-正常收流完成后，关闭 `input.part`、原子改名为 `input.mp4` 并提交持久任务，立即返回 `202 { job }`；请求不会等待 ffprobe、兼容处理或 Postiz。`after(wakeVideoProcessingWorker)` 只唤醒持久 worker，不是任务存储。202 不是媒体已可用，也不创建草稿。
+正常收流完成后，关闭 `input.part`、原子改名为内部 `input.mp4` 并提交持久任务，立即返回 `202 { job }`；请求不会等待 ffprobe、兼容处理或 Postiz。`after(wakeVideoProcessingWorker)` 只唤醒持久 worker，不是任务存储。202 不是媒体已可用，也不创建草稿。
 
 同 owner 已成功 request ID 的文件 SHA-256 相同则保留 `200 { video }` 回放；未成功的同 owner/request/hash 返回原 `202 { job }`，不会再入队；不同 hash 为 `409 REQUEST_ID_CONFLICT`。失败或取消任务不会原地重跑，重试需新 request ID。回放仍完整收流核对 SHA-256，不信客户端 hash；不同 owner 的 request ID 互不影响。已取消任务不能返回可消费的 video。
 
@@ -43,9 +43,9 @@
 
 请求按 chunk 写入 spool 下随机 job UUID 的 `input.part`，计算 SHA-256，目录 0700、文件 0600，不将 500 MiB 读成整块 Buffer。原流/temp 工具保留，但此入口采用持久 spool。流完整关闭后原子改名并入队；明确回滚/未提交才删输入，COMMIT 结果不确定保留待核对，不能在请求 finally 无条件删除。
 
-读取阶段限 5 分钟。ffprobe 每次限 15 秒、输出 64 KiB、单次分配 64 MiB、单线程；ffmpeg 兼容处理限 300 秒；上游 multipart 限 180 秒；完整 worker lease/deadline 为 15 分钟，包含验证、转码、上传和登记。`openAsBlob` 从文件构造原生 FormData，明确 `adjust=false`，不依赖 Postiz 转码。兼容的 H.264/yuv420p/AAC MP4 直接使用输入，不重编码；AV1/HEVC 等由本地兼容模块决定是否转为 H.264 MP4，必要时处理音轨、旋转、像素格式、尺寸和帧率。输入与输出均有 500 MiB 边界，服务资源预算不是五个平台的通用发布保证。
+读取阶段限 5 分钟。ffprobe 每次限 15 秒、输出 64 KiB、单次分配 64 MiB、单线程；ffmpeg 兼容处理限 300 秒；上游 multipart 限 180 秒；完整 worker lease/deadline 为 15 分钟，包含验证、转码、上传和登记。`openAsBlob` 从文件构造原生 FormData，明确 `adjust=false`，不依赖 Postiz 转码。兼容的 H.264/yuv420p/AAC MP4 直接使用输入，不重编码；兼容的 H.264/AAC MOV 由本地兼容模块 remux 为 MP4，不重编码；AV1/HEVC 等不兼容编码，或需要处理的音轨、旋转、像素格式、尺寸和帧率，由本地兼容模块转为 H.264 MP4。输入与输出均有 500 MiB 边界，服务资源预算不是五个平台的通用发布保证。
 
-仅接受本地、有效 MP4，宽高/时长及流结构要满足兼容模块边界。强制 mov demuxer、仅 file 协议、禁用 dref/绝对外部引用，不处理网络播放列表。worker 先检查账户未禁用、UUID 派生目录、文件类型/权限/单链接、实际大小与 SHA-256；文件来源不由客户端决定。兼容输出重新探测；错误不回传 stderr、密钥或磁盘路径。实际 provider 兼容性仍需上线验收。
+仅接受本地、有效 MP4 或 QuickTime MOV，宽高/时长及流结构要满足兼容模块边界。强制 mov demuxer、仅 file 协议、禁用 dref/绝对外部引用，不处理网络播放列表。worker 先检查账户未禁用、UUID 派生目录、文件类型/权限/单链接、实际大小与 SHA-256；文件来源不由客户端决定。兼容输出重新探测；错误不回传 stderr、密钥或磁盘路径。实际 provider 兼容性仍需上线验收。
 
 收流仍每进程最多 2 个、每 owner 1 个；queued+running 每 owner 1 个、全局 8 个，MySQL GET_LOCK 短锁串行保护事务中的 count+insert，不能裸 COUNT 竞争。worker 每进程只跑 1 个，claim 使用 `FOR UPDATE SKIP LOCKED` 和随机 lease。本方案只支持单应用进程/单节点；共享数据库锁不等于跨节点共享 spool 或跨实例收流限流。按现有并发上限估算，8 个任务输入、2 个正在接收的输入和 1 个转码输出合计可占约 5.4 GiB，另需为失败残留预留空间。
 
