@@ -27,6 +27,7 @@ import {
   formatPostTimestamp,
   isTargetSetEditable,
   platformRuleFor,
+  postPublicationLabel,
   publishScheduleError,
   tiktokPostError,
   youtubePostError,
@@ -932,24 +933,32 @@ export default function PostEditorView({
                   const canonical = normalizeSocialPlatform(target.platform);
                   const meta = canonical ? PLATFORM_META[canonical as Platform] : undefined;
                   const canRetry = target.status === "not_started" || target.status === "failed" || target.status === "rejected";
+                  const isAccepted = target.status === "accepted";
+                  const targetStyle = isAccepted && target.publicationState === "ERROR" ? "failed" : target.status;
+                  const statusLabel = isAccepted
+                    ? (target.publicationState != null ? postPublicationLabel(target) : acceptedLabel)
+                    : POST_TARGET_STATUS_LABEL[target.status];
                   return (
-                    <li key={target.integrationId} className={`post-editor-target ${target.status}`}>
+                    <li key={target.integrationId} className={`post-editor-target ${targetStyle}`}>
                       <div className="post-editor-target-head">
                         <span className="posts-platform-mark" style={{ "--chip-accent": meta?.accent || "#71717a" } as React.CSSProperties}>{meta?.short || (target.platform || "?").slice(0, 2).toUpperCase()}</span>
                         <span className="post-editor-target-name">
                           <strong>{target.accountName || target.integrationId}</strong>
-                          <small className={`target-state ${target.status}`}>{t(target.status === "accepted" ? acceptedLabel : POST_TARGET_STATUS_LABEL[target.status])}</small>
+                          <small className={`target-state ${targetStyle}`}>{t(statusLabel)}</small>
                         </span>
                       </div>
                       {target.requiresReminder && (
                         <div className="post-editor-target-warning">{t("This account publishes via mobile app reminder rather than automatic posting.")}</div>
                       )}
-                      {target.status === "accepted" && (
+                      {isAccepted && (
                         <div className="post-editor-target-meta">
                           {target.postizPostId ? <span>{t(publishMode === "draft" ? "Postiz draft" : "Postiz post")}: <code>{target.postizPostId}</code></span> : <span>{t("Accepted without a tracking ID; check Postiz before resubmitting.")}</span>}
                           {target.submittedAt && <span>{formatPostTimestamp(target.submittedAt)}</span>}
+                          {target.publishedAt && <span>{t("Published at")}: {formatPostTimestamp(target.publishedAt)}</span>}
                         </div>
                       )}
+                      {isAccepted && target.publishedUrl && <a className="post-editor-target-link" href={target.publishedUrl} target="_blank" rel="noopener noreferrer">{t("View published post")}</a>}
+                      {isAccepted && target.publicationError && <div className="post-editor-target-error">{t(target.publicationError)}</div>}
                       {target.status === "pending_unknown" && <div className="post-editor-target-warning">{t("Result unconfirmed. Open Postiz and check before doing anything else.")}</div>}
                       {(target.status === "failed" || target.status === "rejected") && target.error && <div className="post-editor-target-error">{t(target.error)}</div>}
                       {target.warning && target.status !== "pending_unknown" && <div className="post-editor-target-warning">{t(target.warning)}</div>}

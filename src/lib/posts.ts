@@ -285,15 +285,52 @@ export async function loadPostRow(ownerUserId: string, postId: string): Promise<
   return rows.length ? rows[0] : null;
 }
 
+/** Publication fields projected from the audit/tracking joins for one target row. */
+type TargetPublicationRow = {
+  publication_state?: PostTarget["publicationState"];
+  published_at?: string | null;
+  release_url?: string | null;
+  publication_error?: string | null;
+  publication_error_kind?: string | null;
+};
+
+/**
+ * Adds the last-known publication result to an accepted target. Only the live snapshot of the post
+ * may project a URL or error, so edits or non-accepted states cannot inherit an older result.
+ */
+function withPublication(result: PostTarget, target: TargetPublicationRow, currentVersion: number): PostTarget {
+  if (result.status !== "accepted" || result.snapshotVersion !== currentVersion) return result;
+  const state = target.publication_state ?? null;
+  let publishedUrl: string | null = null;
+  if (state === "PUBLISHED" && target.release_url) {
+    try {
+      const url = new URL(target.release_url);
+      if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) publishedUrl = url.href;
+    } catch { /* Malformed release URL is not useful to the reader. */ }
+  }
+  const isPollingError = target.publication_error_kind === "polling"
+    || (!target.publication_error_kind && /^(?:Postiz|Buffer|发布引擎) (?:状态查询失败|尚未确认)/.test(target.publication_error ?? ""));
+  return { ...result, publicationState: state, publishedUrl,
+    publishedAt: state === "PUBLISHED" ? parsePostTimestamp(target.published_at)?.toISOString() ?? null : null,
+    publicationError: state === "ERROR" && !isPollingError ? target.publication_error ?? null : null };
+}
+
 export async function listTargetRows(connection: Pick<PoolConnection, "execute"> | ReturnType<typeof database>, postId: string): Promise<PostTarget[]> {
-  const [rows] = await connection.execute<TargetRow[]>(
+  const [rows] = await connection.execute<(TargetRow & TargetPublicationRow & { post_version: number })[]>(
     `SELECT t.integration_id, t.engine_id, t.platform, t.account_name, ${POST_TARGET_STATUS_SQL} AS status,
-            t.snapshot_version, t.postiz_post_id, t.audit_id, t.warning, t.error, t.submitted_at
+            t.snapshot_version, t.postiz_post_id, t.audit_id, t.warning, t.error, t.submitted_at,
+            p.version AS post_version,
+            CASE WHEN tracking.last_checked_at IS NOT NULL AND (
+              tracking.state <> 'DRAFT' OR tracking.last_error IS NULL OR tracking.save_action IS NOT NULL
+              OR tracking.postiz_publish_date IS NOT NULL
+            ) THEN tracking.state END AS publication_state,
+            COALESCE(tracking.postiz_publish_date, tracking.confirmed_at) AS published_at,
+            tracking.release_url, tracking.last_error AS publication_error, tracking.last_error_kind AS publication_error_kind
        FROM post_targets t JOIN posts p ON p.id = t.post_id ${POST_TARGET_REVIEW_JOINS}
       WHERE t.post_id=? ORDER BY t.created_at`,
     [postId]
   );
-  return rows.map(toTarget);
+  return rows.map(row => withPublication(toTarget(row), row, Number(row.post_version)));
 }
 
 export async function getManualPost(ownerUserId: string, postId: string): Promise<ManualPostDetail | null> {
@@ -309,10 +346,7 @@ export async function getSubmittedManualPost(postId: string): Promise<ManualPost
   );
   const row = rows[0];
   if (!row) return null;
-  const [targets] = await database().execute<(TargetRow & {
-    publication_state: PostTarget["publicationState"]; published_at: string | null;
-    release_url: string | null; publication_error: string | null; publication_error_kind?: string | null;
-  })[]>(
+  const [targets] = await database().execute<(TargetRow & TargetPublicationRow)[]>(
     `SELECT t.integration_id, t.engine_id, t.platform, t.account_name, t.snapshot_version,
             CASE WHEN t.snapshot_version=p.version THEN ${POST_TARGET_STATUS_SQL} ELSE 'not_started' END AS status,
             CASE WHEN t.snapshot_version=p.version THEN t.postiz_post_id END AS postiz_post_id,
@@ -328,23 +362,7 @@ export async function getSubmittedManualPost(postId: string): Promise<ManualPost
        FROM post_targets t JOIN posts p ON p.id=t.post_id ${POST_TARGET_REVIEW_JOINS}
       WHERE t.post_id=? AND p.version=? AND ${CURRENT_SUBMISSION} ORDER BY t.created_at`, [postId, row.version]
   );
-  const detail = toPostDetail(row, targets.map(target => {
-    const result = toTarget(target);
-    if (result.snapshotVersion !== Number(row.version)) return result;
-    const state = target.publication_state;
-    let publishedUrl: string | null = null;
-    if (state === "PUBLISHED" && target.release_url) {
-      try {
-        const url = new URL(target.release_url);
-        if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) publishedUrl = url.href;
-      } catch { /* Malformed release URL is not useful to the reader. */ }
-    }
-    const isPollingError = target.publication_error_kind === "polling"
-      || (!target.publication_error_kind && /^(?:Postiz|Buffer|发布引擎) (?:状态查询失败|尚未确认)/.test(target.publication_error ?? ""));
-    return { ...result, publicationState: state, publishedUrl,
-      publishedAt: state === "PUBLISHED" ? parsePostTimestamp(target.published_at)?.toISOString() ?? null : null,
-      publicationError: state === "ERROR" && !isPollingError ? target.publication_error : null };
-  }));
+  const detail = toPostDetail(row, targets.map(target => withPublication(toTarget(target), target, Number(row.version))));
   const { imageMediaIds, videoMediaId, ...safeDetail } = detail;
   const attachmentUrls = imageMediaIds?.map((_, index) => attachmentUrl(postId, detail.version, String(index)))
     ?? (detail.imageUrl ? [attachmentUrl(postId, detail.version, "inline")] : []);

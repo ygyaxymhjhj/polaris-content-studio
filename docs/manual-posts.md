@@ -107,6 +107,10 @@ engine, so a simultaneous administrator change can still race with creation of t
   anything that reached Postiz must be removed there.
 - **Accounts follow the existing assignment model.** Members only see and submit to accounts assigned to them; an account may be shared by several members, and all of them have the same access. Administrators can use any account but cannot read another member's post, and they are the only ones who can change the assignment list. Members have
   no Postiz back office entry, so editing an accepted draft is an administrator hand-off.
+- **Member publication visibility.** A member's own post detail exposes the same publication state,
+  published time and published link as Team submissions for the current submitted snapshot; older
+  snapshots never inherit an earlier target's link. Members still cannot open Team submissions or
+  another member's post.
 - **Images.** Select or drop up to ten JPG/PNG/WebP images, append more, remove individual images,
   or move them left/right. X permits four; YouTube requires one MP4 instead. Each original may be
   up to 30 MiB; the browser prepares at most 1 MiB/2048 px before uploading it individually.

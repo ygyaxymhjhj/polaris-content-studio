@@ -221,12 +221,30 @@ test("team reads expose only the submitted version, with per-account publication
   assert.equal(targets.account.publishedUrl, "https://example.invalid/published");
   assert.equal(targets["other-account"].publicationState, "ERROR");
   assert.equal(targets["other-account"].publicationError, "平台拒绝发布。");
+  const ownerDetail = await storage.getManualPost("owner", postId);
+  const ownerTargets = Object.fromEntries(ownerDetail.targets.map(target => [target.integrationId, target]));
+  assert.equal(ownerTargets.account.publicationState, "PUBLISHED");
+  assert.equal(ownerTargets.account.publishedUrl, "https://example.invalid/published");
+  assert.equal(ownerTargets.account.publishedAt, "2030-03-01T00:00:00.000Z");
+  assert.equal(ownerTargets["other-account"].publicationState, "ERROR");
+  assert.equal(ownerTargets["other-account"].publicationError, "平台拒绝发布。");
   assert.deepEqual(await storage.getSubmittedAttachment(postId, 4, "inline", false), { dataUrl: "submitted-image" });
 
   sql.exec("UPDATE social_post_tracking SET state='DRAFT', save_action=NULL, postiz_publish_date=NULL, last_error='Postiz 状态查询失败，稍后重试。' WHERE publish_audit_id='other-audit'");
   const unconfirmed = (await storage.getSubmittedManualPost(postId)).targets.find(target => target.integrationId === "other-account");
   assert.equal(unconfirmed.publicationState, null);
   assert.equal(postTypes.postPublicationLabel(unconfirmed), "Pending confirmation");
+
+  // Even on the current snapshot, non-accepted targets must never project publication results.
+  sql.exec("UPDATE post_targets SET status='pending_unknown' WHERE integration_id='account'");
+  for (const readDetail of [await storage.getManualPost("owner", postId), await storage.getSubmittedManualPost(postId)]) {
+    const unknownTarget = readDetail.targets.find(target => target.integrationId === "account");
+    assert.equal(unknownTarget.status, "pending_unknown");
+    assert.equal(unknownTarget.publicationState, undefined);
+    assert.equal(unknownTarget.publishedUrl, undefined);
+    assert.equal(unknownTarget.publishedAt, undefined);
+    assert.equal(unknownTarget.publicationError, undefined);
+  }
 
   sql.exec("UPDATE post_targets SET status='failed'; UPDATE posts SET version=5, content='private rewrite', image_data='private-image';");
   assert.equal((await storage.listManualPosts("admin", { ...team, search: "private" })).counts.all, 0);
@@ -235,6 +253,9 @@ test("team reads expose only the submitted version, with per-account publication
   assert.equal(await storage.getSubmittedAttachment(postId, 4, "inline", false), null);
   assert.equal(await storage.getSubmittedAttachment(postId, 5, "inline", false), null);
   assert.equal((await storage.getManualPost("owner", postId)).content, "private rewrite");
+  const stale = await storage.getManualPost("owner", postId);
+  assert.equal(stale.targets.every(target => target.publicationState === undefined && target.publishedUrl === undefined),
+    true, "an edited post never inherits publication results from an older snapshot");
 }));
 
 test("team filters combine platform, account and submitter on current submitted targets", () => withHarness(async ({ sql, storage }) => {

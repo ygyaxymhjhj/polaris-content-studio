@@ -1159,6 +1159,7 @@ html[lang="vi"] .topbar .system-status { display: none; }
 .target-state.submitting { color: var(--info-text); }
 .post-editor-target-meta { display: flex; flex-wrap: wrap; gap: 10px; color: var(--text-muted); font: 10px "DM Mono", monospace; overflow-wrap: anywhere; }
 .post-editor-target-meta code { color: var(--text); }
+.post-editor-target-link { justify-self: start; color: var(--info-text); font-size: 11px; text-decoration: underline; }
 .post-editor-target-warning { color: var(--warn-text); font-size: 11px; line-height: 1.55; }
 .post-editor-target-error { color: var(--danger-text); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
 .post-editor-target .secondary-button { justify-self: start; padding: 7px 11px; }

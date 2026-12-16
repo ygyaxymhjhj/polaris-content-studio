@@ -1352,6 +1352,45 @@ try {
   assert.equal(await page.getByRole('button', { name: 'Schedule posts', exact: true }).count(), 1, 'the hand-off action reflects the mode');
   assert.deepEqual(errors, []);
 
+  // Members see publication state, published time and link on their own post detail.
+  const publishedAt = '2026-12-15T11:43:36.000Z';
+  storedPost = { ...structuredClone(reviewPost), editable: false, frozenReason: 'accepted', targets: [
+    { ...reviewTarget, publicationState: 'PUBLISHED', publishedAt, publishedUrl: 'https://example.invalid/published', publicationError: null },
+    { ...reviewTarget, integrationId: 'channel-linkedin', platform: 'linkedin', accountName: 'Company page',
+      publicationState: 'ERROR', publishedAt: null, publishedUrl: null, publicationError: 'Platform rejected the post' }
+  ] };
+  await page.goto(`${origin}/?postId=${storedPost.id}`);
+  const publishedTarget = page.locator('.post-editor-target.accepted');
+  await publishedTarget.waitFor();
+  assert.match(await publishedTarget.innerText(), /published/i);
+  assert.match(await publishedTarget.innerText(), /published at/i);
+  assert.equal(await publishedTarget.getByRole('link', { name: 'View published post' }).getAttribute('href'), 'https://example.invalid/published');
+  const failedPublication = page.locator('.post-editor-target.failed');
+  await failedPublication.waitFor();
+  assert.match(await failedPublication.innerText(), /publish failed/i);
+  assert.match(await failedPublication.innerText(), /Platform rejected the post/);
+  assert.deepEqual(errors, []);
+
+  // Unconfirmed accepted targets keep the publish-mode label, and non-accepted targets ignore stray publication fields.
+  storedPost = { ...structuredClone(reviewPost), publishMode: 'schedule', scheduledAt: '2030-03-01T00:00:00.000Z',
+    editable: false, frozenReason: 'accepted', targets: [
+      { ...reviewTarget, status: 'accepted', publicationState: null, publishedAt: null, publishedUrl: null, publicationError: null },
+      { ...reviewTarget, integrationId: 'channel-linkedin', platform: 'linkedin', accountName: 'Company page',
+        status: 'pending_unknown', publicationState: 'ERROR', publishedAt, publishedUrl: 'https://example.invalid/leaked',
+        publicationError: 'Leaked publication error' }
+    ] };
+  await page.goto(`${origin}/?postId=${storedPost.id}`);
+  const unconfirmedScheduled = page.locator('.post-editor-target.accepted');
+  await unconfirmedScheduled.waitFor();
+  assert.match(await unconfirmedScheduled.innerText(), /scheduled/i);
+  assert.doesNotMatch(await unconfirmedScheduled.innerText(), /pending confirmation/i);
+  const unknownPublication = page.locator('.post-editor-target.pending_unknown');
+  await unknownPublication.waitFor();
+  assert.equal(await page.locator('.post-editor-target.failed').count(), 0);
+  assert.equal(await unknownPublication.getByRole('link', { name: 'View published post' }).count(), 0);
+  assert.doesNotMatch(await unknownPublication.innerText(), /Leaked publication error/);
+  assert.deepEqual(errors, []);
+
   const teamId = '55555555-5555-4555-8555-555555555555';
   const untitledExcerpt = 'WHY CYPRUS? An interview about market opportunities and the people behind them. '.repeat(5).trim();
   const teamPosts = [
