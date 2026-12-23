@@ -26,6 +26,7 @@ export const MAX_POST_IMAGE_DATA_URL_LENGTH = 4 * Math.ceil(MAX_POST_IMAGE_BYTES
 const MAX_INPUT_PIXELS = 4_200_000;
 const MAX_IMAGE_DIMENSION = 2048;
 const THUMBNAIL_DIMENSION = 480;
+const MIN_OUTPUT_DIMENSION = 64;
 
 const dataUrlPattern = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 
@@ -90,11 +91,22 @@ export async function validatePostImage(dataUrl: string, filename?: string): Pro
 
     // A small probe forces a real pixel decode of the whole file, so truncated or corrupted data
     // fails here instead of surfacing as a broken image inside Postiz.
-    const normalized = await sharp(decoded.buffer, { failOn: "warning", limitInputPixels: MAX_INPUT_PIXELS, animated: false })
-      .rotate()
-      .toFormat(decoded.format as "jpeg" | "png" | "webp")
-      .toBuffer();
-    if (!normalized.length || normalized.length > MAX_POST_IMAGE_BYTES) {
+    const format = decoded.format as "jpeg" | "png" | "webp";
+    const encode = (palette: boolean, edge?: number) => {
+      let image = sharp(decoded.buffer, { failOn: "warning", limitInputPixels: MAX_INPUT_PIXELS, animated: false }).rotate();
+      if (edge) image = image.resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true });
+      if (format === "png" && palette) return image.png({ palette: true, compressionLevel: 9 }).toBuffer({ resolveWithObject: true });
+      return image.toFormat(format).toBuffer({ resolveWithObject: true });
+    };
+    let encoded = await encode(false);
+    // Re-encoding a compact source can grow it past the stored limit (palette PNG, low-quality WebP).
+    if (encoded.data.length > MAX_POST_IMAGE_BYTES) {
+      if (format === "png") encoded = await encode(true);
+      for (let edge = Math.floor(Math.max(width, height) * 0.8); encoded.data.length > MAX_POST_IMAGE_BYTES && edge >= MIN_OUTPUT_DIMENSION; edge = Math.floor(edge * 0.8)) {
+        encoded = await encode(format === "png", edge);
+      }
+    }
+    if (!encoded.data.length || encoded.data.length > MAX_POST_IMAGE_BYTES) {
       return { ok: false, error: "The image is too large after processing. Try a smaller file." };
     }
 
@@ -107,10 +119,10 @@ export async function validatePostImage(dataUrl: string, filename?: string): Pro
     return {
       ok: true,
       image: {
-        dataUrl: encodeDataUrl(decoded.format, normalized),
+        dataUrl: encodeDataUrl(format, encoded.data),
         thumbnailDataUrl: encodeDataUrl("jpeg", thumbnail),
-        width,
-        height,
+        width: encoded.info.width,
+        height: encoded.info.height,
         filename: (filename || "post-image").slice(0, POST_TITLE_MAX_LENGTH)
       }
     };

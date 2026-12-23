@@ -175,6 +175,65 @@ test("remote URLs, animated formats and oversized images are rejected", async ()
   assert.equal(bombResult.ok, false, "the pixel guard must reject images over the limit");
 });
 
+function lcgHighBits(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state >>> 16;
+  };
+}
+
+test("a compact palette PNG that expands when re-encoded is accepted at its full dimensions", async () => {
+  const width = 2048;
+  const height = 2020;
+  const next = lcgHighBits(1);
+  const palette = [[0, 0, 0], [255, 0, 200], [17, 240, 90], [240, 30, 255]];
+  const pixels = Buffer.alloc(width * height * 3);
+  for (let offset = 0; offset < pixels.length; offset += 3) {
+    const color = palette[next() & 3];
+    pixels[offset] = color[0];
+    pixels[offset + 1] = color[1];
+    pixels[offset + 2] = color[2];
+  }
+  const source = await sharp(pixels, { raw: { width, height, channels: 3 } })
+    .png({ palette: true, colours: 4, compressionLevel: 9, dither: 0 }).toBuffer();
+  assert.ok(source.length <= 1024 * 1024, "the browser uploads this original file unchanged");
+
+  const validated = await media.validatePostImage(pngDataUrl(source), "交易.png");
+
+  assert.equal(validated.ok, true, validated.ok ? undefined : validated.error);
+  assert.equal(validated.image.width, width);
+  assert.equal(validated.image.height, height);
+  assert.match(validated.image.thumbnailDataUrl, /^data:image\/jpeg;base64,/);
+  const stored = Buffer.from(validated.image.dataUrl.split(",")[1], "base64");
+  assert.ok(stored.length <= media.MAX_POST_IMAGE_BYTES);
+  const storedMeta = await sharp(stored).metadata();
+  assert.equal(storedMeta.format, "png");
+  assert.equal(storedMeta.width, width);
+  assert.equal(storedMeta.height, height);
+});
+
+test("a compact WebP whose re-encode exceeds the limit is downscaled to fit", async () => {
+  const width = 2048;
+  const height = 2048;
+  const next = lcgHighBits(1);
+  const pixels = Buffer.alloc(width * height * 3);
+  for (let offset = 0; offset < pixels.length; offset++) pixels[offset] = next() & 255;
+  const source = await sharp(pixels, { raw: { width, height, channels: 3 } }).webp({ quality: 5 }).toBuffer();
+  assert.ok(source.length <= 1024 * 1024, "the browser uploads this original file unchanged");
+
+  const validated = await media.validatePostImage(`data:image/webp;base64,${source.toString("base64")}`, "photo.webp");
+
+  assert.equal(validated.ok, true, validated.ok ? undefined : validated.error);
+  assert.ok(validated.image.width < width && validated.image.height < height);
+  const stored = Buffer.from(validated.image.dataUrl.split(",")[1], "base64");
+  assert.ok(stored.length <= media.MAX_POST_IMAGE_BYTES);
+  const storedMeta = await sharp(stored).metadata();
+  assert.equal(storedMeta.format, "webp");
+  assert.equal(storedMeta.width, validated.image.width);
+  assert.equal(storedMeta.height, validated.image.height);
+});
+
 /* ------------------------------------------------------------------ *
  * 3. Route-level validation for creating a post.
  * ------------------------------------------------------------------ */
